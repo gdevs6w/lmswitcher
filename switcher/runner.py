@@ -16,8 +16,9 @@ from .spec import LaunchSpec, build_argv, check, errors, resolve
 
 
 def engine_for(build: Build) -> Engine | None:
-    adapter = adapter_for(build.tags, build.binary)
-    return load_engine_cached(adapter, build.path, build.binary)
+    engine = getattr(build, "engine", "auto")
+    adapter = adapter_for(build.tags, build.binary, engine)
+    return load_engine_cached(adapter, build.path, build.binary, engine)
 
 
 def _profile_flag_dict(profile: Profile) -> dict[str, object]:

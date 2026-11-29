@@ -93,8 +93,29 @@ class StrataAdapter(EngineAdapter):
 
 ADAPTERS: list[EngineAdapter] = [StrataAdapter(), LlamaCppAdapter()]
 
+#: Families offered in the "Add build" picker. `auto` lets detection decide.
+AUTO_ENGINE = "auto"
+ENGINE_CHOICES: tuple[tuple[str, str], ...] = (
+    ("auto (detect)", AUTO_ENGINE),
+    ("llama.cpp", "llama.cpp"),
+    ("strata", "strata"),
+)
 
-def adapter_for(tags: list[str], binary: str | None = None) -> EngineAdapter:
+
+def adapter_by_family(family: str | None) -> EngineAdapter | None:
+    for adapter in ADAPTERS:
+        if adapter.family == family:
+            return adapter
+    return None
+
+
+def adapter_for(
+    tags: list[str], binary: str | None = None, engine: str = AUTO_ENGINE
+) -> EngineAdapter:
+    if engine and engine != AUTO_ENGINE:
+        explicit = adapter_by_family(engine)
+        if explicit is not None:
+            return explicit
     blob = " ".join(tags + ([binary] if binary else [])).lower()
     if "strata" in blob:
         return ADAPTERS[0]
@@ -130,16 +151,29 @@ def detect_version(text: str) -> str | None:
     return match.group(1) if match else None
 
 
-def load_engine(adapter: EngineAdapter, path: str, binary: str | None) -> Engine | None:
+def load_engine(
+    adapter: EngineAdapter, path: str, binary: str | None, family: str | None = None
+) -> Engine | None:
     found = adapter.find_binary(path, binary)
     if found is None:
         return None
     workdir = workdir_for(path)
     specs, source = adapter.read_specs(found, workdir)
     if not specs:
-        return None
+        # An explicitly chosen family must still be launchable; fall back to the
+        # seed so validation uses the known llama.cpp flag set.
+        if family in ("llama.cpp", "strata"):
+            specs, source = SEED_SPECS, "seed-forced"
+        else:
+            return None
     version = detect_version(_run_help(found, workdir, "--version"))
-    return Engine(family=adapter.family, binary=found, specs=specs, version=version, source=source)
+    return Engine(
+        family=family or adapter.family,
+        binary=found,
+        specs=specs,
+        version=version,
+        source=source,
+    )
 
 
 #: Bump when the meaning of a cache entry changes (e.g. engine validation rules),
@@ -184,23 +218,25 @@ def _cache_key(binary: Path) -> str:
         return str(binary)
 
 
-def load_engine_cached(adapter: EngineAdapter, path: str, binary: str | None) -> Engine | None:
+def load_engine_cached(
+    adapter: EngineAdapter, path: str, binary: str | None, family: str | None = None
+) -> Engine | None:
     found = adapter.find_binary(path, binary)
     if found is None:
         return None
-    key = _cache_key(found)
+    key = _cache_key(found) + f"|{family or adapter.family}"
     cache = _cache_load()
     entry = cache.get(key)
     if entry:
         specs = {name: FlagSpec(**spec) for name, spec in entry["specs"].items()}
         return Engine(
-            family=adapter.family,
+            family=family or adapter.family,
             binary=found,
             specs=specs,
             version=entry.get("version"),
             source=entry.get("source", "cache"),
         )
-    engine = load_engine(adapter, path, binary)
+    engine = load_engine(adapter, path, binary, family)
     if engine is not None:
         cache[key] = {
             "specs": {

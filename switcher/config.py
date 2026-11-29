@@ -35,6 +35,8 @@ class Build:
     env: dict[str, str] = field(default_factory=dict)
     profiles: list[Profile] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
+    #: Explicit engine family chosen when the build was added ("auto" = detect).
+    engine: str = "auto"
 
 
 @dataclass
@@ -62,6 +64,7 @@ def _build_from_dict(raw: dict) -> Build:
         env=dict(raw.get("env", {})),
         profiles=[_profile_from_dict(p) for p in raw.get("profile", [])],
         tags=list(raw.get("tags", [])),
+        engine=raw.get("engine", "auto"),
     )
 
 
@@ -87,6 +90,7 @@ def save_config(config: Config, path: Path | None = None) -> Path:
                 "binary": build.binary,
                 "env": build.env,
                 "tags": build.tags,
+                "engine": build.engine,
                 "profile": [
                     {
                         "name": p.name,

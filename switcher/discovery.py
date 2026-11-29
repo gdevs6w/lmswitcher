@@ -54,22 +54,34 @@ def _scan(root: Path, names: tuple[str, ...]) -> Path | None:
 
 
 def discover(path: str) -> tuple[str, str] | None:
+    return discover_with(path, ("llama-server",))
+
+
+def discover_with(path: str, binary_names: tuple[str, ...]) -> tuple[str, str] | None:
+    """Find the first of `binary_names` (in order) under `path`."""
     root = Path(path).expanduser()
     if root.is_file():
         return str(root.parent), root.name
     if not root.is_dir():
         return None
 
+    all_names: list[str] = []
+    for binary in binary_names:
+        for name in _names(binary):
+            if name not in all_names:
+                all_names.append(name)
+    names = tuple(all_names)
+
     for sub in SEARCH_SUBDIRS:
         directory = root / sub if sub else root
         if not directory.is_dir():
             continue
-        for name in _names("llama-server"):
+        for name in names:
             candidate = directory / name
             if candidate.is_file():
                 return str(directory), candidate.name
 
-    found = _scan(root, _names("llama-server"))
+    found = _scan(root, names)
     if found is not None:
         return str(found.parent), found.name
     return None

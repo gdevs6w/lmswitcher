@@ -26,10 +26,12 @@ from textual.widgets import (
 )
 
 from .config import Build, Config, Profile, config_path, load_config, save_config
-from .discovery import discover
+from .discovery import discover, discover_with
 from .drop import existing_paths, is_model_file, parse_dropped_paths
+from .engines import AUTO_ENGINE, ENGINE_CHOICES, adapter_by_family
 from .models import ModelFile, scan_all
 from .models_screen import ModelsScreen
+from .processes_screen import ProcessesScreen
 from .runner import ServerProcess, describe_command
 from .tags import detect_info
 
@@ -84,10 +86,12 @@ class BuildForm(ModalScreen[Build | None]):
             yield Label("Add build", classes="dialog-title")
             yield Input(
                 value=self._initial_path,
-                placeholder="Path to llama.cpp checkout or build/bin (drop or paste)",
+                placeholder="Path to checkout or build/bin (drop or paste)",
                 id="path",
             )
             yield Static("", id="path-preview", classes="dialog-hint")
+            yield Label("engine", classes="dialog-label")
+            yield Select(list(ENGINE_CHOICES), prompt="engine", value=AUTO_ENGINE, id="engine")
             yield Input(placeholder="Name (optional)", id="name")
             with Horizontal(classes="dialog-buttons"):
                 yield Button("Add", variant="primary", id="ok")
@@ -119,18 +123,34 @@ class BuildForm(ModalScreen[Build | None]):
         preview.update("searching...")
         self._run_preview(raw)
 
+    def _discover_for(self, raw_path: str, engine: str) -> tuple[str, str] | None:
+        adapter = adapter_by_family(engine) if engine != AUTO_ENGINE else None
+        if adapter is None:
+            return discover(raw_path)
+        return discover_with(raw_path, adapter.binary_names)
+
     @work(exclusive=True, group="preview")
     async def _run_preview(self, raw: str) -> None:
-        found = await asyncio.to_thread(discover, raw)
+        engine = self._selected_engine()
+        found = await asyncio.to_thread(self._discover_for, raw, engine)
         if self._done:
             return
-        text = (
-            "✗ llama-server not found at this path"
-            if found is None
-            else f"✓ {found[1]}  →  {found[0]}"
-        )
+        if found is None:
+            suggestion = ""
+            if engine != AUTO_ENGINE:
+                suggestion = f"  ({engine} selected - binary name may differ)"
+            text = f"✗ no engine binary found at this path{suggestion}"
+        else:
+            info = await asyncio.to_thread(detect_info, found[0], found[1], False)
+            family = engine if engine != AUTO_ENGINE else (info.engine or "?")
+            version = f" b{info.version}" if info.version else ""
+            text = f"✓ {found[1]}  →  {found[0]}   [{family}{version}]"
         with contextlib.suppress(NoMatches):
             self.query_one("#path-preview", Static).update(text)
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "engine":
+            self._update_preview()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "cancel":
@@ -150,23 +170,30 @@ class BuildForm(ModalScreen[Build | None]):
             self._preview_timer = None
         self.dismiss(result)
 
+    def _selected_engine(self) -> str:
+        value = self.query_one("#engine", Select).value
+        return value if isinstance(value, str) and value else AUTO_ENGINE
+
     def _submit(self) -> None:
         if self._done:
             return
         raw_path = self.query_one("#path", Input).value.strip()
         name = self.query_one("#name", Input).value.strip()
+        engine = self._selected_engine()
         if not raw_path:
             self.notify("Path is required", severity="error")
             return
-        found = discover(raw_path)
+        found = self._discover_for(raw_path, engine)
         if found is None:
-            self.notify("No llama-server found at that path", severity="error")
+            hint = "llama-server" if engine == AUTO_ENGINE else f"{engine} binary"
+            self.notify(f"No {hint} found at that path", severity="error")
             return
         directory, binary = found
         self._result = Build(
             name=name or Path(directory).name or directory,
             path=directory,
             binary=binary,
+            engine=engine,
         )
         self._close(self._result)
 
@@ -285,6 +312,7 @@ class SwitcherApp(App):
         Binding("d", "delete", "Delete"),
         Binding("t", "refresh_tags", "Tags"),
         Binding("m", "models", "Models"),
+        Binding("p", "processes", "Processes"),
         Binding("v", "preview", "Dry run"),
     ]
 
@@ -332,6 +360,9 @@ class SwitcherApp(App):
 
         self.push_screen(ModelsScreen(self.config, refresh), lambda _: self.load_models())
 
+    def action_processes(self) -> None:
+        self.push_screen(ProcessesScreen(self.config))
+
     @work(exclusive=True, group="tags")
     async def refresh_tags(self, only_name: str | None = None) -> None:
         changed = False
@@ -342,6 +373,8 @@ class SwitcherApp(App):
                 continue
             info = await asyncio.to_thread(detect_info, build.path, build.binary)
             tags = info.tags()
+            if getattr(build, "engine", AUTO_ENGINE) not in (AUTO_ENGINE, None):
+                tags = [build.engine, *[t for t in tags if t not in ("llama.cpp", "strata")]]
             if tags and tags != build.tags:
                 build.tags = tags
                 changed = True
