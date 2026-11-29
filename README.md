@@ -158,6 +158,8 @@ server_flag = ""                    # "" = сервер по умолчанию
 version_files = ["--version", "BUILD.json"]
 health_path = "/health"
 process_names = ["my-engine"]
+args_hint = "--max-context 8192"    # подсказка в поле аргументов профиля
+port_hint = "8080"                  # "" = у движка нет порта, поле скрыто
 ```
 
 Свой файл `%APPDATA%\switcher\engines.toml` (или `~/.config/switcher/engines.toml`)
@@ -166,6 +168,10 @@ process_names = ["my-engine"]
 
 В Python остаётся только то, что не данные: парсер `--help`, слияние с сидом
 и рендер argv (`flags.py`, `spec.py`, `engines.py`).
+
+Подсказки в UI тоже берутся из данных: поле «Add build» показывает бинарники
+выбранного движка, а форма профиля — пример аргументов из `args_hint` и скрывает
+поле порта, если `port_hint` пуст (у strata порта нет).
 
 ## Движки
 

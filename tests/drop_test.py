@@ -95,7 +95,7 @@ async def test_drop_model_creates_profile(tmp: Path) -> None:
         app.post_message(Paste(f'"{model}"'))
         assert await wait_for(pilot, lambda: bool(app.config.builds[0].profiles))
         profile = app.config.builds[0].profiles[0]
-        assert profile.args == ["-m", str(model)], profile.args
+        assert profile.args == ["--model", str(model)], profile.args
     print("model drop ok:", profile.name, profile.args)
 
 

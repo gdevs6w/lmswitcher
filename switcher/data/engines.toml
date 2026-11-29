@@ -16,6 +16,8 @@
 #   version_files   where to read the version: files in the build dir, or "--version"
 #   health_path     HTTP path for the ready check
 #   process_names   process names (without extension) for the process scanner
+#   args_hint       example arguments shown in the profile form
+#   port_hint       default port shown in the profile form ("" = no port field)
 
 # --------------------------------------------------------------------------- #
 # llama.cpp
@@ -175,6 +177,8 @@ server_flag = ""
 version_files = ["build-info.cpp", "CMakeCache.txt", "--version"]
 health_path = "/health"
 process_names = ["llama-server", "server", "llama-cli"]
+args_hint = "-c 8192 -ngl 99 --jinja"
+port_hint = "8080"
 
 # Named bundles a profile can opt into; profile flags override them.
 [presets.llama.fast]
@@ -405,3 +409,5 @@ server_flag = "serve"
 version_files = ["BUILD.json", "--version"]
 health_path = "/health"
 process_names = ["strata-poly", "strata", "strata-server"]
+args_hint = "--max-context 8192 --vram-pool"
+port_hint = ""

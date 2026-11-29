@@ -28,7 +28,7 @@ from textual.widgets import (
 from .config import Build, Config, Profile, config_path, load_config, save_config
 from .discovery import discover, discover_with
 from .drop import existing_paths, is_model_file, parse_dropped_paths
-from .engines import AUTO_ENGINE, detect_engine, engine_choices, engine_spec
+from .engines import AUTO_ENGINE, all_engines, detect_engine, engine_choices, engine_spec
 from .models import ModelFile, scan_all
 from .models_screen import ModelsScreen
 from .processes_screen import ProcessesScreen
@@ -74,9 +74,10 @@ def _build_markup(build: Build) -> str:
 class BuildForm(ModalScreen[Build | None]):
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
-    def __init__(self, initial_path: str = "") -> None:
+    def __init__(self, initial_path: str = "", engine: str = AUTO_ENGINE) -> None:
         super().__init__()
         self._initial_path = initial_path
+        self._initial_engine = engine
         self._result: Build | None = None
         self._done = False
         self._preview_timer = None
@@ -86,7 +87,7 @@ class BuildForm(ModalScreen[Build | None]):
             yield Label("Add build", classes="dialog-title")
             yield Input(
                 value=self._initial_path,
-                placeholder="Path to checkout or build/bin (drop or paste)",
+                placeholder=self._path_placeholder(AUTO_ENGINE),
                 id="path",
             )
             yield Static("", id="path-preview", classes="dialog-hint")
@@ -97,10 +98,27 @@ class BuildForm(ModalScreen[Build | None]):
                 yield Button("Add", variant="primary", id="ok")
                 yield Button("Cancel", id="cancel")
 
+    @staticmethod
+    def _path_placeholder(engine: str) -> str:
+        return "Path to checkout or build/bin (drop or paste)"
+
+    @staticmethod
+    def _binaries_for(engine: str) -> str:
+        spec = engine_spec(engine) if engine != AUTO_ENGINE else None
+        if spec is None:
+            names: list[str] = []
+            for choice in all_engines():
+                name = choice.binaries[0] if choice.binaries else choice.family
+                names.append(name)
+            return " / ".join(names)
+        return " / ".join(spec.binaries[:2])
+
     def on_mount(self) -> None:
         self.call_after_refresh(self._init_form)
 
     def _init_form(self) -> None:
+        if self._initial_engine != AUTO_ENGINE:
+            self.query_one("#engine", Select).value = self._initial_engine
         self._update_preview()
         self.query_one("#path", Input).focus()
 
@@ -116,9 +134,11 @@ class BuildForm(ModalScreen[Build | None]):
         if not self.query("#path-preview"):
             return
         preview = self.query_one("#path-preview", Static)
+        engine = self._selected_engine()
         raw = self.query_one("#path", Input).value.strip()
         if not raw:
-            preview.update("llama-server / llama-server.exe will be located automatically")
+            binaries = self._binaries_for(engine)
+            preview.update(f"{binaries} will be located automatically under this path")
             return
         preview.update("searching...")
         self._run_preview(raw)
@@ -204,11 +224,34 @@ class BuildForm(ModalScreen[Build | None]):
 class ProfileForm(ModalScreen[Profile | None]):
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
-    def __init__(self, models: list[ModelFile] | None = None) -> None:
+    def __init__(
+        self,
+        models: list[ModelFile] | None = None,
+        engine: str = AUTO_ENGINE,
+    ) -> None:
         super().__init__()
         self._done = False
         self._models = models or []
         self._model_path: str | None = None
+        self._spec = engine_spec(engine) if engine != AUTO_ENGINE else None
+
+    @property
+    def _engine_label(self) -> str:
+        return self._spec.label if self._spec is not None else "engine"
+
+    def _args_hint(self) -> str:
+        if self._spec is not None and self._spec.args_hint:
+            return self._spec.args_hint
+        hints = [spec.args_hint for spec in all_engines() if spec.args_hint]
+        return hints[0] if hints else "extra arguments"
+
+    def _port_default(self) -> str:
+        if self._spec is not None:
+            return self._spec.port_hint
+        for spec in all_engines():
+            if spec.port_hint:
+                return spec.port_hint
+        return ""
 
     def compose(self) -> ComposeResult:
         options = [("(none — add args manually)", "")]
@@ -217,10 +260,15 @@ class ProfileForm(ModalScreen[Profile | None]):
         with Vertical(classes="dialog"):
             yield Label("Add profile", classes="dialog-title")
             yield Input(placeholder="Name", id="name")
-            yield Input(placeholder="Port", id="port", value="8080")
+            if self._port_default():
+                yield Input(
+                    placeholder=f"Port ({self._engine_label})",
+                    id="port",
+                    value=self._port_default(),
+                )
             yield Label("model", classes="dialog-label")
             yield Select(options, prompt="select a model", id="model", allow_blank=True)
-            yield Input(placeholder="-m model.gguf -c 8192 -ngl 99", id="args")
+            yield Input(placeholder=self._args_hint(), id="args")
             with Horizontal(classes="dialog-buttons"):
                 yield Button("Add", variant="primary", id="ok")
                 yield Button("Cancel", id="cancel")
@@ -262,20 +310,26 @@ class ProfileForm(ModalScreen[Profile | None]):
         if not name:
             self.notify("Name is required", severity="error")
             return
-        port_raw = self.query_one("#port", Input).value.strip() or "8080"
-        try:
-            port = int(port_raw)
-        except ValueError:
-            self.notify("Port must be a number", severity="error")
-            return
+        port_fields = self.query("#port")
+        if port_fields:
+            port_raw = port_fields.first(Input).value.strip() or "8080"
+            try:
+                port = int(port_raw)
+            except ValueError:
+                self.notify("Port must be a number", severity="error")
+                return
+        else:
+            # Engine has no port concept (e.g. strata --serve).
+            port = 0
         args_raw = self.query_one("#args", Input).value.strip()
         try:
             args = shlex.split(args_raw) if args_raw else []
         except ValueError as exc:
             self.notify(f"Bad args: {exc}", severity="error")
             return
-        if self._model_path and not any(a in ("-m", "--model") for a in args):
-            args = ["-m", self._model_path, *args]
+        if self._model_path and not any(a.startswith("--model") or a == "-m" for a in args):
+            # `--model` is understood by both llama.cpp and strata.
+            args = ["--model", self._model_path, *args]
         self._close(Profile(name=name, args=args, port=port))
 
     def action_cancel(self) -> None:
@@ -489,11 +543,12 @@ class SwitcherApp(App):
         if build is None:
             self.notify("Select a build first, then drop the model", severity="warning")
             return
+        # `--model` is the canonical form for every supported engine.
         for model in models:
             name = model.stem
             if any(p.name == name for p in build.profiles):
                 name = f"{name}-{len(build.profiles) + 1}"
-            build.profiles.append(Profile(name=name, args=["-m", str(model)]))
+            build.profiles.append(Profile(name=name, args=["--model", str(model)]))
         save_config(self.config)
         self._reload_profiles()
         self.notify(f"Added {len(models)} profile(s) from dropped model(s)")
@@ -527,7 +582,7 @@ class SwitcherApp(App):
             self._reload_profiles()
             self.notify(f"Added profile {profile.name}")
 
-        self.push_screen(ProfileForm(self.models), handle)
+        self.push_screen(ProfileForm(self.models, build.engine), handle)
 
     def action_start(self) -> None:
         build = self._selected_build()

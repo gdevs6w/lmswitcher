@@ -138,7 +138,7 @@ async def test_profile_form_select(tmp: Path) -> None:
             await asyncio.sleep(0.03)
     assert captured and captured[0] is not None
     profile = captured[0]
-    assert profile.args[:2] == ["-m", "C:/m/a.gguf"], profile.args
+    assert profile.args[:2] == ["--model", "C:/m/a.gguf"], profile.args
     assert profile.name == "test"
     print("profile form select ok")
 

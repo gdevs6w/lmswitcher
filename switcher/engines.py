@@ -42,6 +42,14 @@ class EngineSpec:
     version_files: tuple[str, ...] = ("--version",)
     health_path: str = "/health"
     process_names: tuple[str, ...] = ()
+    #: Example arguments for the profile form (engine-specific flag names).
+    args_hint: str = ""
+    #: Default port shown in the profile form; "" means the engine has no port.
+    port_hint: str = ""
+
+    @property
+    def has_port(self) -> bool:
+        return bool(self.port_hint)
 
     def seed_specs(self) -> dict[str, FlagSpec]:
         return load_seed(self.seed)
@@ -57,6 +65,8 @@ class Engine:
     needs_host_port: bool = True
     server_flag: str = ""
     health_path: str = "/health"
+    args_hint: str = ""
+    port_hint: str = ""
 
     def spec(self, name: str) -> FlagSpec | None:
         return self.specs.get(name)
@@ -127,6 +137,8 @@ def _spec_from_table(table: dict) -> EngineSpec:
         version_files=tuple(table.get("version_files", ("--version",))),
         health_path=table.get("health_path", "/health"),
         process_names=tuple(table.get("process_names", ())),
+        args_hint=table.get("args_hint", ""),
+        port_hint=str(table.get("port_hint", "")),
     )
 
 
@@ -374,6 +386,8 @@ def load_engine(
         needs_host_port=spec.needs_host_port,
         server_flag=spec.server_flag,
         health_path=spec.health_path,
+        args_hint=spec.args_hint,
+        port_hint=spec.port_hint,
     )
 
 
@@ -452,6 +466,8 @@ def load_engine_cached(
             needs_host_port=spec.needs_host_port,
             server_flag=spec.server_flag,
             health_path=spec.health_path,
+            args_hint=spec.args_hint,
+            port_hint=spec.port_hint,
         )
     engine = load_engine(spec, path, binary, explicit)
     if engine is not None:
