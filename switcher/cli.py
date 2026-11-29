@@ -16,7 +16,7 @@ def cmd_tui(_: argparse.Namespace) -> int:
 
 def cmd_list(_: argparse.Namespace) -> int:
     config = load_config()
-    if not config.builds:
+    if not config.builds and not config.model_dirs:
         print(f"No builds yet. Config: {config_path()}")
         return 0
     for build in config.builds:
@@ -25,6 +25,14 @@ def cmd_list(_: argparse.Namespace) -> int:
         for profile in build.profiles:
             port = f":{profile.port}"
             print(f"    {profile.name} {port}  {' '.join(profile.args)}")
+    if config.model_dirs:
+        from .models import scan_all
+
+        models = scan_all(config.model_dirs)
+        print(f"\nmodel folders ({len(models)} models):")
+        for root in config.model_dirs:
+            count = sum(1 for m in models if m.root == root)
+            print(f"    {root}  ({count})")
     return 0
 
 

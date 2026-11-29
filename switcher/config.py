@@ -38,6 +38,7 @@ class Build:
 @dataclass
 class Config:
     builds: list[Build] = field(default_factory=list)
+    model_dirs: list[str] = field(default_factory=list)
 
 
 def _profile_from_dict(raw: dict) -> Profile:
@@ -65,7 +66,10 @@ def load_config(path: Path | None = None) -> Config:
     if not path.is_file():
         return Config()
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
-    return Config(builds=[_build_from_dict(b) for b in raw.get("build", [])])
+    return Config(
+        builds=[_build_from_dict(b) for b in raw.get("build", [])],
+        model_dirs=[str(d) for d in raw.get("model_dirs", [])],
+    )
 
 
 def save_config(config: Config, path: Path | None = None) -> Path:
@@ -85,7 +89,8 @@ def save_config(config: Config, path: Path | None = None) -> Path:
                 ],
             }
             for build in config.builds
-        ]
+        ],
+        "model_dirs": config.model_dirs,
     }
     path.write_text(tomli_w.dumps(data), encoding="utf-8")
     return path

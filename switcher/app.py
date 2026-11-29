@@ -20,12 +20,15 @@ from textual.widgets import (
     ListItem,
     ListView,
     RichLog,
+    Select,
     Static,
 )
 
 from .config import Build, Config, Profile, config_path, load_config, save_config
 from .discovery import discover
 from .drop import existing_paths, is_model_file, parse_dropped_paths
+from .models import ModelFile, scan_all
+from .models_screen import ModelsScreen
 from .runner import ServerProcess, describe_command
 from .tags import detect_info
 
@@ -173,19 +176,41 @@ class BuildForm(ModalScreen[Build | None]):
 class ProfileForm(ModalScreen[Profile | None]):
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
-    def __init__(self) -> None:
+    def __init__(self, models: list[ModelFile] | None = None) -> None:
         super().__init__()
         self._done = False
+        self._models = models or []
+        self._model_path: str | None = None
 
     def compose(self) -> ComposeResult:
+        options = [("(none — add args manually)", "")]
+        for model in self._models:
+            options.append((model.label(), model.path))
         with Vertical(classes="dialog"):
             yield Label("Add profile", classes="dialog-title")
             yield Input(placeholder="Name", id="name")
             yield Input(placeholder="Port", id="port", value="8080")
+            yield Label("model", classes="dialog-label")
+            yield Select(options, prompt="select a model", id="model", allow_blank=True)
             yield Input(placeholder="-m model.gguf -c 8192 -ngl 99", id="args")
             with Horizontal(classes="dialog-buttons"):
                 yield Button("Add", variant="primary", id="ok")
                 yield Button("Cancel", id="cancel")
+
+    def on_mount(self) -> None:
+        self.call_after_refresh(self._init)
+
+    def _init(self) -> None:
+        self.query_one("#name", Input).focus()
+        if len(self._models) == 1:
+            self.query_one("#model", Select).value = self._models[0].path
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        value = event.value
+        self._model_path = value if isinstance(value, str) and value else None
+        name_input = self.query_one("#name", Input)
+        if self._model_path and not name_input.value.strip():
+            name_input.value = Path(self._model_path).stem
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "cancel":
@@ -221,6 +246,8 @@ class ProfileForm(ModalScreen[Profile | None]):
         except ValueError as exc:
             self.notify(f"Bad args: {exc}", severity="error")
             return
+        if self._model_path and not any(a in ("-m", "--model") for a in args):
+            args = ["-m", self._model_path, *args]
         self._close(Profile(name=name, args=args, port=port))
 
     def action_cancel(self) -> None:
@@ -237,6 +264,7 @@ class SwitcherApp(App):
     #log { height: 10; }
     .dialog { width: 70; height: auto; padding: 1 2; background: $surface; }
     .dialog-title { text-style: bold; padding-bottom: 1; }
+    .dialog-label { color: $text-muted; padding: 1 1 0 1; }
     .dialog-hint { color: $text-muted; padding: 0 1; height: auto; }
     .dialog-buttons { height: auto; align: right middle; padding-top: 1; }
     .dialog-buttons Button { margin-left: 1; }
@@ -255,6 +283,7 @@ class SwitcherApp(App):
         Binding("r", "restart", "Restart"),
         Binding("d", "delete", "Delete"),
         Binding("t", "refresh_tags", "Tags"),
+        Binding("m", "models", "Models"),
     ]
 
     def __init__(self) -> None:
@@ -262,6 +291,7 @@ class SwitcherApp(App):
         self.config: Config = load_config()
         self.server: ServerProcess | None = None
         self.current_build: Build | None = None
+        self.models: list[ModelFile] = []
 
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
@@ -282,6 +312,18 @@ class SwitcherApp(App):
         self.set_interval(1.0, self._refresh_status)
         self.set_interval(0.2, self._drain_log)
         self.refresh_tags()
+        self.load_models()
+
+    @work(exclusive=True, group="models")
+    async def load_models(self) -> None:
+        self.models = await asyncio.to_thread(scan_all, list(self.config.model_dirs))
+
+    def action_models(self) -> None:
+        def refresh() -> None:
+            save_config(self.config)
+            self.load_models()
+
+        self.push_screen(ModelsScreen(self.config, refresh), lambda _: self.load_models())
 
     @work(exclusive=True, group="tags")
     async def refresh_tags(self, only_name: str | None = None) -> None:
@@ -312,7 +354,8 @@ class SwitcherApp(App):
                 f"pid {self.server.pid}  :{self.server.profile.port}  {state}"
             )
         else:
-            status.update("○ idle")
+            extra = f"  ·  {len(self.models)} models" if self.config.model_dirs else ""
+            status.update(f"○ idle{extra}")
 
     def _refresh_status(self) -> None:
         self._set_status()
@@ -426,7 +469,7 @@ class SwitcherApp(App):
             self._reload_profiles()
             self.notify(f"Added profile {profile.name}")
 
-        self.push_screen(ProfileForm(), handle)
+        self.push_screen(ProfileForm(self.models), handle)
 
     def action_start(self) -> None:
         build = self._selected_build()
