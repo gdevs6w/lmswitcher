@@ -8,7 +8,15 @@ from switcher.discovery import discover
 
 def test_config_roundtrip(tmp: Path) -> None:
     path = tmp / "config.toml"
-    cfg = Config(builds=[Build(name="main", path="D:/llama", profiles=[Profile(name="q", args=["-m", "a.gguf"], port=9090)])])
+    cfg = Config(
+        builds=[
+            Build(
+                name="main",
+                path="D:/llama",
+                profiles=[Profile(name="q", args=["-m", "a.gguf"], port=9090)],
+            )
+        ]
+    )
     save_config(cfg, path)
     loaded = load_config(path)
     assert loaded.builds[0].name == "main"

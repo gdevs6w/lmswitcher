@@ -32,6 +32,7 @@ class Build:
     binary: str = "llama-server"
     env: dict[str, str] = field(default_factory=dict)
     profiles: list[Profile] = field(default_factory=list)
+    tags: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -55,6 +56,7 @@ def _build_from_dict(raw: dict) -> Build:
         binary=raw.get("binary", "llama-server"),
         env=dict(raw.get("env", {})),
         profiles=[_profile_from_dict(p) for p in raw.get("profile", [])],
+        tags=list(raw.get("tags", [])),
     )
 
 
@@ -76,6 +78,7 @@ def save_config(config: Config, path: Path | None = None) -> Path:
                 "path": build.path,
                 "binary": build.binary,
                 "env": build.env,
+                "tags": build.tags,
                 "profile": [
                     {"name": p.name, "args": p.args, "port": p.port, "env": p.env}
                     for p in build.profiles

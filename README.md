@@ -33,6 +33,20 @@ python -m venv .venv
 Бинарник (`llama-server` / `llama-server.exe`) ищется автоматически в самом пути,
 `build/bin`, `build/Release`, `bin`, `build` и рекурсивно.
 
+## Теги
+
+У билда в списке показываются авто-теги (в фоне, кешируются в конфиг):
+
+- **движок** — `llama.cpp` / `strata` (по имени чекаута);
+- **форк** — `owner/repo`, если `.git` рядом и remote не апстрим (b0nsai/prism и т.п.);
+- **ОС** — `win` / `linux` / `mac` по расширению бинарника;
+- **бэкенды** — по соседним `ggml-*.dll/.so` (`cuda`, `rocm`, `vulkan`, `metal`, `sycl`, ...);
+- **версия** — `b4723` из `build-info.cpp` / `CMakeCache.txt` / `--version` (в этом порядке);
+- **коммит** — короткий hash из `build-info` / `CMakeCache` / `git rev-parse`.
+
+`t` в TUI — перечитать теги выбранного билда (или всех, если ничего не выбрано).
+`switcher list` тоже показывает теги.
+
 ## Drag & drop
 
 Перетащи путь в окно терминала — TUI перехватит вставку:

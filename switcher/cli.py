@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from .config import find_build, find_profile, load_config, config_path
+from .config import config_path, find_build, find_profile, load_config
 from .runner import ServerProcess, describe_command
 
 
@@ -20,7 +20,8 @@ def cmd_list(_: argparse.Namespace) -> int:
         print(f"No builds yet. Config: {config_path()}")
         return 0
     for build in config.builds:
-        print(f"{build.name}  [{build.path}] ({build.binary})")
+        tags = f"  [{' '.join(build.tags)}]" if build.tags else ""
+        print(f"{build.name}{tags}  [{build.path}] ({build.binary})")
         for profile in build.profiles:
             port = f":{profile.port}"
             print(f"    {profile.name} {port}  {' '.join(profile.args)}")
@@ -53,7 +54,9 @@ def cmd_run(ns: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="switcher", description="Switch llama.cpp / strata builds")
+    parser = argparse.ArgumentParser(
+        prog="switcher", description="Switch llama.cpp / strata builds"
+    )
     parser.set_defaults(func=cmd_tui)
     sub = parser.add_subparsers(dest="command")
 

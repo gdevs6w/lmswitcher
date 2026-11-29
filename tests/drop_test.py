@@ -13,7 +13,10 @@ def test_parser(tmp: Path) -> None:
     assert parse_dropped_paths(quoted)[0].name == model.name
 
     dropped = "'D:/src/llama.cpp/build/bin'"
-    assert str(parse_dropped_paths(dropped)[0]) in ("D:/src/llama.cpp/build/bin", "D:\\src\\llama.cpp\\build\\bin")
+    assert str(parse_dropped_paths(dropped)[0]) in (
+        "D:/src/llama.cpp/build/bin",
+        "D:\\src\\llama.cpp\\build\\bin",
+    )
 
     uri = model.resolve().as_uri()
     assert parse_dropped_paths(uri)[0].name == model.name

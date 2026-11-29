@@ -3,7 +3,8 @@ from __future__ import annotations
 import shlex
 from pathlib import Path
 
-from textual import events
+from rich.markup import escape
+from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
@@ -24,6 +25,7 @@ from .config import Build, Config, Profile, config_path, load_config, save_confi
 from .discovery import discover
 from .drop import existing_paths, is_model_file, parse_dropped_paths
 from .runner import ServerProcess, describe_command
+from .tags import detect_info
 
 
 def _profile_summary(profile: Profile, build: Build) -> str:
@@ -31,6 +33,34 @@ def _profile_summary(profile: Profile, build: Build) -> str:
     if len(text) > 60:
         text = text[:57] + "..."
     return f"{profile.name}  :{profile.port}  {text}"
+
+
+TAG_STYLES = {
+    "llama.cpp": "bold cyan",
+    "strata": "bold magenta",
+    "win": "grey62",
+    "linux": "grey62",
+    "mac": "grey62",
+    "cuda": "bold green",
+    "rocm": "bold red",
+    "vulkan": "bold yellow",
+    "metal": "bold blue",
+    "cpu": "grey62",
+}
+
+
+def _tag_markup(tag: str) -> str:
+    style = TAG_STYLES.get(tag)
+    if style is None:
+        style = "green" if tag.startswith("b") and tag[1:].isdigit() else "grey54"
+    return f"[{style}]{escape(tag)}[/]"
+
+
+def _build_markup(build: Build) -> str:
+    line = f"{escape(build.name)}"
+    if build.tags:
+        line += "\n" + " ".join(_tag_markup(tag) for tag in build.tags)
+    return line
 
 
 class BuildForm(ModalScreen[Build | None]):
@@ -180,6 +210,7 @@ class SwitcherApp(App):
         Binding("s", "stop", "Stop"),
         Binding("r", "restart", "Restart"),
         Binding("d", "delete", "Delete"),
+        Binding("t", "refresh_tags", "Tags"),
     ]
 
     def __init__(self) -> None:
@@ -207,6 +238,23 @@ class SwitcherApp(App):
         self._set_status()
         self.set_interval(1.0, self._refresh_status)
         self.set_interval(0.2, self._drain_log)
+        self.refresh_tags()
+
+    @work(thread=True, exclusive=True, group="tags")
+    def refresh_tags(self, only_name: str | None = None) -> None:
+        changed = False
+        for build in list(self.config.builds):
+            if only_name is not None and build.name != only_name:
+                continue
+            if only_name is None and build.tags:
+                continue
+            info = detect_info(build.path, build.binary)
+            if info.tags() and info.tags() != build.tags:
+                build.tags = info.tags()
+                changed = True
+        if changed:
+            save_config(self.config)
+            self.call_from_thread(self._reload_builds)
 
     def notify_config(self) -> None:
         self.notify(f"Config: {config_path()}")
@@ -236,7 +284,7 @@ class SwitcherApp(App):
         view = self.query_one("#build-list", ListView)
         view.clear()
         for build in self.config.builds:
-            view.append(ListItem(Label(build.name)))
+            view.append(ListItem(Label(_build_markup(build))))
         self._reload_profiles()
 
     def _selected_build(self) -> Build | None:
@@ -306,6 +354,7 @@ class SwitcherApp(App):
             self.config.builds.append(build)
             save_config(self.config)
             self._reload_builds()
+            self.refresh_tags(build.name)
             self.notify(f"Added {build.name}")
 
         self.push_screen(BuildForm(initial_path), handle)
@@ -370,6 +419,14 @@ class SwitcherApp(App):
             return
         self.query_one("#log", RichLog).write(f"$ {describe_command(cmd)}")
         self._set_status()
+
+    def action_refresh_tags(self) -> None:
+        build = self._selected_build()
+        if build is None:
+            self.refresh_tags()
+            return
+        self.refresh_tags(build.name)
+        self.notify(f"Detecting tags for {build.name}...")
 
     def action_delete(self) -> None:
         build = self._selected_build()
