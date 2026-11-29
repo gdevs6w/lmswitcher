@@ -177,14 +177,24 @@ port_hint = "8080"                  # "" = у движка нет порта, п
 
 Движки отличаются не только флагами, но и CLI. Поддержаны:
 
-| | llama.cpp | strata |
+| | llama.cpp | strata (PolyStrata) |
 |---|---|---|
-| бинарник | `llama-server(.exe)` | `strata-poly.exe`, `strata-vision.exe`, `strata(.exe)` |
-| модель | `-m/--model` | `--model` |
-| контекст | `-c/--ctx-size` | `--max-context` |
-| сервер | по умолчанию | `--serve` |
-| порт/хост | `--port`/`--host` | нет (в конфиг не подставляются) |
+| точка входа | `llama-server(.exe)` | `python terminal/serve/server.py --engine strata` |
+| модель | `-m/--model` | в run config `strata-<model>.json` |
+| контекст | `-c/--ctx-size` | `--max-context` в том же JSON |
+| порт | `--port`/`--host` | `--port` у обёртки |
 | версия | `build-info.cpp` / `--version` | `BUILD.json` |
+
+**Важно про strata:** бинарник `strata-poly.exe` — не сервер, он общается по
+stdin/stdout. HTTP API поднимает Python-обёртка, ровно как в их `run-*.bat`.
+Модель, контекст и все настройки карты живут в JSON, который пишет их `setup.py`
+(поля `tokenizer`, `lib_dirs`, `expert-profile` снаружи не воспроизвести), поэтому
+switcher эти файлы **выбирает**, а не генерирует.
+
+Если в папке билда есть `terminal/serve/server.py`, форма профиля предлагает
+список `terminal/strata-*.json` и берёт порт из выбранного файла. При запуске
+switcher вызывает обёртку с `--ready-file`, чтобы точно знать, что API поднялся.
+Если обёртки нет, strata запускается напрямую (как обычный движок).
 
 Возможности каждого бинарника читаются из его `--help` (поддерживаются оба
 формата — один флаг на строку и несколько; у strata ещё и продолжения описаний).

@@ -404,10 +404,15 @@ binaries = ["strata-poly", "strata", "strata-server", "llama-server"]
 seed = "strata"
 markers = ["max-context", "serve", "vram-pool"]
 path_markers = ["strata", "poly"]
+# The HTTP server is the Python wrapper, not the engine binary: the engine only
+# speaks stdin/stdout. `python serve/server.py --engine strata --config X.json`
+# is what the project's own run-*.bat files start.
+launcher = "{root}/terminal/serve/server.py"
+config_glob = "{root}/terminal/strata-*.json"
 needs_host_port = false
 server_flag = "serve"
 version_files = ["BUILD.json", "--version"]
 health_path = "/health"
 process_names = ["strata-poly", "strata", "strata-server"]
-args_hint = "--max-context 8192 --vram-pool"
-port_hint = ""
+args_hint = "--engine strata --config strata-<model>.json"
+port_hint = "8080"

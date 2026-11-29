@@ -40,9 +40,11 @@ async def test_args_hint_matches_engine(tmp: Path) -> None:
         strata = await open_profile_form(app, pilot, "strata")
         hint = str(strata.query_one("#args", Input).placeholder)
         print("strata args hint:", hint)
-        assert "--max-context" in hint, hint
+        # strata starts through its wrapper with a run config, so the field is
+        # for extra wrapper arguments, not engine flags.
         assert "-ngl" not in hint, hint
-        assert not strata.query("#port"), "strata has no port field"
+        assert "--engine" in hint or "extra arguments" in hint, hint
+        assert strata.query("#port"), "the wrapper takes --port"
         strata._close(None)
     print("args hint per engine ok")
 
@@ -60,8 +62,8 @@ async def test_auto_engine_hint(tmp: Path) -> None:
     print("auto hint ok")
 
 
-async def test_strata_profile_without_port(tmp: Path) -> None:
-    """Submitting a strata profile must not require a port field."""
+async def test_strata_profile_without_wrapper(tmp: Path) -> None:
+    """A strata build without its wrapper falls back to plain engine args."""
     build_dir = tmp / "strata"
     build_dir.mkdir(parents=True)
     (build_dir / "strata-poly.exe").write_text("", encoding="utf-8")
@@ -88,14 +90,13 @@ async def test_strata_profile_without_port(tmp: Path) -> None:
     profile = captured[0]
     print("strata profile:", profile.args, "port:", profile.port)
     assert "--model" in profile.args, profile.args
-    assert profile.port == 0
     print("strata profile ok")
 
 
 async def main(tmp: Path) -> None:
     await test_args_hint_matches_engine(tmp / "a")
     await test_auto_engine_hint(tmp / "b")
-    await test_strata_profile_without_port(tmp / "c")
+    await test_strata_profile_without_wrapper(tmp / "c")
 
 
 if __name__ == "__main__":

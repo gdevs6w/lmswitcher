@@ -30,6 +30,8 @@ class Profile:
     env: dict[str, str] = field(default_factory=dict)
     flags: dict[str, object] = field(default_factory=dict)
     extra_args: list[str] = field(default_factory=list)
+    #: Run config a wrapper-script engine starts from (strata's strata-*.json).
+    config: str = ""
 
 
 @dataclass
@@ -59,6 +61,7 @@ def _profile_from_dict(raw: dict) -> Profile:
         env=dict(raw.get("env", {})),
         flags=dict(raw.get("flags", {})),
         extra_args=list(raw.get("extra_args", [])),
+        config=raw.get("config", ""),
     )
 
 
@@ -105,6 +108,7 @@ def save_config(config: Config, path: Path | None = None) -> Path:
                         "env": p.env,
                         "flags": p.flags,
                         "extra_args": p.extra_args,
+                        "config": p.config,
                     }
                     for p in build.profiles
                 ],

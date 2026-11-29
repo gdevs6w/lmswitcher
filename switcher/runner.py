@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import queue
 import shlex
 import subprocess
 import sys
+import tempfile
 import threading
 import urllib.request
 from pathlib import Path
@@ -15,10 +17,14 @@ from .engines import (
     AUTO_ENGINE,
     Engine,
     all_engines,
+    config_port,
     detect_engine,
     engine_spec,
     find_binary,
+    find_launcher,
+    find_python,
     load_engine_cached,
+    uses_config,
     workdir_for,
 )
 from .spec import LaunchSpec, build_argv, check, errors, resolve
@@ -122,6 +128,16 @@ def plan(build: Build, profile: Profile) -> tuple[Engine | None, LaunchSpec]:
         extra_args=profile.extra_args,
         engine=engine,
     )
+    if engine is not None and uses_config(engine):
+        # Wrapper script engines (strata) take a run config, not engine flags.
+        # The config carries the model, context and every tuned argument.
+        if profile.config and "config" not in spec.flags:
+            spec.flags["config"] = profile.config
+        if "engine" not in spec.flags:
+            spec.flags["engine"] = engine.family
+        port = config_port(Path(profile.config)) if profile.config else None
+        spec.flags["port"] = port or profile.port
+        return engine, spec
     if engine is not None:
         if engine.needs_host_port:
             if "port" not in spec.flags and profile.port:
@@ -137,6 +153,65 @@ def plan(build: Build, profile: Profile) -> tuple[Engine | None, LaunchSpec]:
     return engine, spec
 
 
+def launcher_argv(engine: Engine, spec: LaunchSpec) -> list[str] | None:
+    """argv for a wrapper-script engine (strata's serve/server.py), or None."""
+    script = find_launcher(engine)
+    if script is None or engine.root is None:
+        return None
+    python = find_python(engine.root)
+    if python is None:
+        return None
+    argv = [str(python), str(script), "--engine", str(spec.flags.get("engine", engine.family))]
+    if spec.flags.get("config"):
+        argv += ["--config", str(spec.flags["config"])]
+    if spec.flags.get("port"):
+        argv += ["--port", str(spec.flags["port"])]
+    # The wrapper writes this file once the API is bound, which is the only
+    # reliable "it is up" signal (their ready.py documents the format).
+    ready = ready_file_path(engine, spec)
+    if ready is not None:
+        argv += ["--ready-file", str(ready)]
+    return [*argv, *spec.extra_args]
+
+
+def ready_file_path(engine: Engine, spec: LaunchSpec) -> Path | None:
+    """Where the wrapper should publish its instance record, if anywhere.
+
+    The wrapper refuses to overwrite an existing file (their ready.py preflight),
+    so a stale one from a killed run is removed first.
+    """
+    if engine.root is None:
+        return None
+    port = spec.flags.get("port") or "0"
+    path = Path(tempfile.gettempdir()) / "switcher" / f"{engine.family}-{port}.ready.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)
+    except OSError:
+        return None
+    return path
+
+
+def check_ready(path: Path) -> dict | None:
+    """Read a ready file published by the wrapper, if it is fresh and complete."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("api_state") != "ready":
+        return None
+    pid = data.get("pid")
+    if isinstance(pid, int):
+        try:
+            import psutil
+
+            if not psutil.pid_exists(pid):
+                return None
+        except ImportError:
+            pass
+    return data
+
+
 class ServerProcess:
     def __init__(self, build: Build, profile: Profile) -> None:
         self.build = build
@@ -144,6 +219,7 @@ class ServerProcess:
         self.engine: Engine | None = None
         self.spec: LaunchSpec | None = None
         self.proc: subprocess.Popen | None = None
+        self.ready_file: Path | None = None
         self.lines: queue.Queue[str | None] = queue.Queue()
 
     @property
@@ -171,6 +247,18 @@ class ServerProcess:
             if raw is None:
                 raise FileNotFoundError(f"{self.build.binary} not found under {self.build.path}")
             return raw
+        if uses_config(engine):
+            argv = launcher_argv(engine, spec)
+            if argv is None:
+                raise FileNotFoundError(
+                    f"{engine.family} needs {engine.launcher} and its venv under {engine.root}"
+                )
+            if not spec.flags.get("config"):
+                raise ValueError(f"{engine.family} needs a run config (strata-*.json)")
+            missing = Path(str(spec.flags["config"]))
+            if not missing.is_file():
+                raise ValueError(f"run config not found: {missing}")
+            return argv
         problems = errors(check(engine, spec))
         if problems:
             raise ValueError("; ".join(p.render() for p in problems))
@@ -184,13 +272,33 @@ class ServerProcess:
             if raw is None:
                 return [], [f"{self.build.binary} not found under {self.build.path}"]
             return raw, []
+        if uses_config(engine):
+            problems: list[str] = []
+            argv = launcher_argv(engine, spec)
+            if argv is None:
+                problems.append(f"launcher or venv missing under {engine.root}")
+                argv = []
+            if not spec.flags.get("config"):
+                problems.append("no run config chosen (strata-*.json)")
+            elif not Path(str(spec.flags["config"])).is_file():
+                problems.append(f"run config not found: {spec.flags['config']}")
+            return argv, problems
         return build_argv(engine, spec), [p.render() for p in check(engine, spec)]
 
     def workdir(self) -> str:
+        # Wrapper-script engines import their own packages relative to the
+        # project root, so they must start there, not next to the binary.
+        if self.engine is not None and uses_config(self.engine) and self.engine.root:
+            return str(self.engine.root)
         return workdir_for(self.build.path)
 
     def start(self) -> list[str]:
         cmd = self.command()
+        self.ready_file = (
+            ready_file_path(self.engine, self.spec)
+            if self.engine is not None and uses_config(self.engine) and self.spec is not None
+            else None
+        )
         env = dict(os.environ)
         if self.spec is not None:
             env.update(self.spec.env)

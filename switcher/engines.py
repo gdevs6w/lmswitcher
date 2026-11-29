@@ -46,10 +46,20 @@ class EngineSpec:
     args_hint: str = ""
     #: Default port shown in the profile form; "" means the engine has no port.
     port_hint: str = ""
+    #: Some engines are started through a wrapper script that takes a JSON run
+    #: config (strata: `python serve/server.py --engine strata --config X.json`).
+    #: Empty means the binary itself is the server.
+    launcher: str = ""
+    #: Directory, relative to the engine root, holding run configs to choose from.
+    config_glob: str = ""
 
     @property
     def has_port(self) -> bool:
         return bool(self.port_hint)
+
+    @property
+    def uses_config(self) -> bool:
+        return bool(self.launcher)
 
     def seed_specs(self) -> dict[str, FlagSpec]:
         return load_seed(self.seed)
@@ -67,6 +77,12 @@ class Engine:
     health_path: str = "/health"
     args_hint: str = ""
     port_hint: str = ""
+    #: Root the build's paths are relative to (the engine checkout).
+    root: Path | None = None
+    #: Wrapper script that starts the HTTP server (strata). Empty = binary is the server.
+    launcher: str = ""
+    #: Glob for run configs the user can pick from.
+    config_glob: str = ""
 
     def spec(self, name: str) -> FlagSpec | None:
         return self.specs.get(name)
@@ -139,6 +155,8 @@ def _spec_from_table(table: dict) -> EngineSpec:
         process_names=tuple(table.get("process_names", ())),
         args_hint=table.get("args_hint", ""),
         port_hint=str(table.get("port_hint", "")),
+        launcher=table.get("launcher", ""),
+        config_glob=table.get("config_glob", ""),
     )
 
 
@@ -283,6 +301,89 @@ def workdir_for(path: str) -> str:
     return str(root.parent if root.is_file() else root)
 
 
+def _fill_root(pattern: str, root: Path) -> Path:
+    return Path(pattern.replace("{root}", str(root)).replace("/", os.sep))
+
+
+def find_launcher(engine: Engine) -> Path | None:
+    """The wrapper script that starts the HTTP server, if this engine has one."""
+    if not engine.launcher or engine.root is None:
+        return None
+    path = _fill_root(engine.launcher, engine.root)
+    return path if path.is_file() else None
+
+
+def find_launcher_for(build_path: str | Path, spec: EngineSpec) -> Path | None:
+    """The wrapper script for a build directory, without loading a full engine."""
+    if not spec.launcher:
+        return None
+    path = _fill_root(spec.launcher, Path(build_path).expanduser())
+    return path if path.is_file() else None
+
+
+def uses_config(engine: Engine | None) -> bool:
+    """True when the engine can only be started through its wrapper script."""
+    return engine is not None and find_launcher(engine) is not None
+
+
+def find_configs(root: Path | str, spec: EngineSpec) -> list[Path]:
+    """Run configs the user can pick for this engine (e.g. strata-*.json)."""
+    if not spec.config_glob:
+        return []
+    base = Path(root).expanduser()
+    pattern = _fill_root(spec.config_glob, base)
+    suffix = pattern.suffix or ".json"
+    directory = pattern.parent
+    if not directory.is_dir():
+        # The build root may not be the project root (binary lives in a subdir);
+        # walk up a little and try again.
+        for parent in list(base.parents)[:3]:
+            alt = _fill_root(spec.config_glob, parent)
+            if alt.parent.is_dir():
+                directory = alt.parent
+                break
+        else:
+            return []
+    return sorted(directory.glob("*" + suffix))
+
+
+def read_run_config(path: Path) -> dict:
+    """Read a run config's few fields switcher needs; never raises."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def describe_config(path: Path) -> str:
+    """A one-line label for a run config: display name, model, and port."""
+    data = read_run_config(path)
+    name = data.get("display_name") or data.get("model_name") or path.stem
+    port = data.get("port")
+    port_text = f"  :{port}" if isinstance(port, int) and port else ""
+    return f"{name}{port_text}"
+
+
+def config_port(path: Path) -> int | None:
+    port = read_run_config(path).get("port")
+    return port if isinstance(port, int) and port > 0 else None
+
+
+def find_python(root: Path) -> Path | None:
+    """The project's own venv interpreter, which setup.py creates."""
+    for candidate in (
+        root / "terminal" / ".venv" / "Scripts" / "python.exe",
+        root / "terminal" / ".venv" / "bin" / "python",
+        root / ".venv" / "Scripts" / "python.exe",
+        root / ".venv" / "bin" / "python",
+        root / "python" / "python.exe",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _run(binary: Path, workdir: str, flag: str) -> str:
     try:
         result = subprocess.run(
@@ -388,6 +489,9 @@ def load_engine(
         health_path=spec.health_path,
         args_hint=spec.args_hint,
         port_hint=spec.port_hint,
+        root=Path(path).expanduser() if Path(path).expanduser().is_dir() else found.parent,
+        launcher=spec.launcher,
+        config_glob=spec.config_glob,
     )
 
 
@@ -468,6 +572,9 @@ def load_engine_cached(
             health_path=spec.health_path,
             args_hint=spec.args_hint,
             port_hint=spec.port_hint,
+            root=Path(path).expanduser() if Path(path).expanduser().is_dir() else found.parent,
+            launcher=spec.launcher,
+            config_glob=spec.config_glob,
         )
     engine = load_engine(spec, path, binary, explicit)
     if engine is not None:

@@ -32,9 +32,13 @@ from .engines import (
     AUTO_ENGINE,
     EngineSpec,
     all_engines,
+    config_port,
+    describe_config,
     detect_engine,
     engine_choices,
     engine_spec,
+    find_configs,
+    find_launcher_for,
 )
 from .models import ModelFile, scan_all
 from .models_screen import ModelsScreen
@@ -44,6 +48,10 @@ from .tags import detect_info
 
 
 def _profile_summary(profile: Profile, build: Build) -> str:
+    if profile.config:
+        label = describe_config(Path(profile.config))
+        extra = f"  {' '.join(shlex.quote(a) for a in profile.args)}" if profile.args else ""
+        return f"{profile.name}  {label}{extra}"
     text = " ".join(shlex.quote(a) for a in profile.args)
     if len(text) > 60:
         text = text[:57] + "..."
@@ -235,21 +243,37 @@ class ProfileForm(ModalScreen[Profile | None]):
         self,
         models: list[ModelFile] | None = None,
         engine: EngineSpec | str | None = None,
+        build: Build | None = None,
     ) -> None:
         super().__init__()
         self._done = False
         self._models = models or []
         self._model_path: str | None = None
+        self._build = build
         if isinstance(engine, EngineSpec):
             self._spec: EngineSpec | None = engine
         elif engine and engine != AUTO_ENGINE:
             self._spec = engine_spec(engine)
         else:
             self._spec = None
+        self._runs: list = []
+        self._run_path: str = ""
+        self._has_launcher = bool(
+            build is not None
+            and self._spec is not None
+            and self._spec.uses_config
+            and find_launcher_for(build.path, self._spec)
+        )
+        if self._has_launcher and build is not None and self._spec is not None:
+            self._runs = find_configs(build.path, self._spec)
 
     @property
     def _engine_label(self) -> str:
         return self._spec.label if self._spec is not None else "engine"
+
+    @property
+    def _uses_config(self) -> bool:
+        return self._has_launcher
 
     def _args_hint(self) -> str:
         if self._spec is not None and self._spec.args_hint:
@@ -272,29 +296,69 @@ class ProfileForm(ModalScreen[Profile | None]):
         with Vertical(classes="dialog"):
             yield Label("Add profile", classes="dialog-title")
             yield Input(placeholder="Name", id="name")
-            if self._port_default():
+            if self._uses_config:
+                # Wrapper-script engines start from a generated run config; the
+                # model, context and every tuned argument live in that file.
+                run_options = [(describe_config(path), str(path)) for path in self._runs]
+                yield Label("run config", classes="dialog-label")
+                if run_options:
+                    yield Select(run_options, prompt="select a configuration", id="runconfig")
+                else:
+                    yield Static(
+                        f"no {self._spec.config_glob.replace('{root}/', '')} found "
+                        f"under {self._build.path if self._build else ''}",
+                        classes="dialog-hint",
+                    )
                 yield Input(
                     placeholder=f"Port ({self._engine_label})",
                     id="port",
                     value=self._port_default(),
                 )
-            yield Label("model", classes="dialog-label")
-            yield Select(options, prompt="select a model", id="model", allow_blank=True)
-            yield Input(placeholder=self._args_hint(), id="args")
+                yield Input(placeholder="extra arguments (optional)", id="args")
+            else:
+                if self._port_default():
+                    yield Input(
+                        placeholder=f"Port ({self._engine_label})",
+                        id="port",
+                        value=self._port_default(),
+                    )
+                yield Label("model", classes="dialog-label")
+                yield Select(options, prompt="select a model", id="model", allow_blank=True)
+                yield Input(placeholder=self._args_hint(), id="args")
             with Horizontal(classes="dialog-buttons"):
                 yield Button("Add", variant="primary", id="ok")
                 yield Button("Cancel", id="cancel")
 
     def on_mount(self) -> None:
-        self.call_after_refresh(self._init)
+        self._init()
 
     def _init(self) -> None:
         self.query_one("#name", Input).focus()
-        if len(self._models) == 1:
+        if not self._uses_config and len(self._models) == 1:
             self.query_one("#model", Select).value = self._models[0].path
+        if self._uses_config and self._runs:
+            first = str(self._runs[0])
+            self.query_one("#runconfig", Select).value = first
+            self._select_run(first)
+
+    def _select_run(self, path: str) -> None:
+        self._run_path = path
+        name_input = self.query_one("#name", Input)
+        if not name_input.value.strip():
+            name_input.value = describe_config(Path(path)).split("  :")[0]
+        port_field = self.query("#port")
+        port = config_port(Path(path))
+        if port and port_field:
+            port_field.first(Input).value = str(port)
 
     def on_select_changed(self, event: Select.Changed) -> None:
         value = event.value
+        if event.select.id == "runconfig":
+            if isinstance(value, str) and value:
+                self._select_run(value)
+            return
+        if event.select.id != "model":
+            return
         self._model_path = value if isinstance(value, str) and value else None
         name_input = self.query_one("#name", Input)
         if self._model_path and not name_input.value.strip():
@@ -323,6 +387,7 @@ class ProfileForm(ModalScreen[Profile | None]):
             self.notify("Name is required", severity="error")
             return
         port_fields = self.query("#port")
+        port = 0
         if port_fields:
             port_raw = port_fields.first(Input).value.strip() or "8080"
             try:
@@ -330,15 +395,27 @@ class ProfileForm(ModalScreen[Profile | None]):
             except ValueError:
                 self.notify("Port must be a number", severity="error")
                 return
-        else:
-            # Engine has no port concept (e.g. strata --serve).
-            port = 0
         args_raw = self.query_one("#args", Input).value.strip()
         try:
             args = shlex.split(args_raw) if args_raw else []
         except ValueError as exc:
             self.notify(f"Bad args: {exc}", severity="error")
             return
+
+        if self._uses_config:
+            if not self._run_path:
+                self.notify("Select a run config", severity="error")
+                return
+            self._close(
+                Profile(
+                    name=name,
+                    port=port,
+                    config=self._run_path,
+                    extra_args=args,
+                )
+            )
+            return
+
         if self._model_path and not any(a.startswith("--model") or a == "-m" for a in args):
             # `--model` is understood by both llama.cpp and strata.
             args = ["--model", self._model_path, *args]
@@ -594,7 +671,7 @@ class SwitcherApp(App):
             self._reload_profiles()
             self.notify(f"Added profile {profile.name}")
 
-        self.push_screen(ProfileForm(self.models, resolve_engine_spec(build)), handle)
+        self.push_screen(ProfileForm(self.models, resolve_engine_spec(build), build), handle)
 
     def action_start(self) -> None:
         build = self._selected_build()

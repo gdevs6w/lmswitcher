@@ -7,22 +7,24 @@ import _isolate
 
 _isolate.self_check()
 
-from textual.widgets import Input  # noqa: E402
+from textual.widgets import Input, Select  # noqa: E402
 
 from switcher.app import SwitcherApp  # noqa: E402
 from switcher.config import Build, Config  # noqa: E402
 
-REAL = Path(r"C:\Users\kostya\Downloads\PolyStrata-data\strata-poly-windows-x64-be429311cde9fc84")
+REPO = Path(r"C:\Users\kostya\Downloads\PolyStrata-main")
 
 
 async def main() -> None:
-    if not REAL.is_dir():
-        print("skip: no real strata build")
+    if not (REPO / "terminal" / "serve" / "server.py").is_file():
+        print("skip: PolyStrata repository not installed")
         return
 
+    # An auto-detected build: the engine must be resolved from the path, and the
+    # repository layout has the wrapper + run configs the form should offer.
     build = Build(
-        name="strata-poly",
-        path=str(REAL),
+        name="polystrata",
+        path=str(REPO),
         binary="strata-poly.exe",
         tags=["strata", "win"],
         engine="auto",  # exactly what the user has
@@ -39,15 +41,20 @@ async def main() -> None:
         app.action_add_profile()
         await pilot.pause()
         form = app.screen
-        hint = str(form.query_one("#args", Input).placeholder)
-        print("args hint:", hint)
-        ports = form.query("#port")
-        print("port fields:", len(ports))
-        assert "--max-context" in hint, hint
-        assert "-ngl" not in hint, hint
-        assert not ports, "strata must not show a port field"
+        # An auto-detected PolyStrata build must be recognized as the wrapper
+        # engine, so the form offers run configs instead of raw engine args.
+        assert form._uses_config, "wrapper engine not detected"
+        picker = form.query("#runconfig")
+        assert picker, "no run config picker for a strata build with a wrapper"
+        options = [str(v) for _, v in picker.first(Select)._options]
+        print("configs:", options)
+        assert any("strata-qwen36" in o for o in options), options
+        assert form.query("#port"), "the wrapper takes a port"
+        name = str(form.query_one("#name", Input).value)
+        print("prefilled name:", name)
+        assert name, "profile name should come from the config"
         form._close(None)
-    print("resolved engine hints ok")
+    print("resolved engine form ok")
 
 
 if __name__ == "__main__":

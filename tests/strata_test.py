@@ -104,6 +104,12 @@ def test_strata_engine_specs(tmp: Path) -> None:
 
 
 def test_strata_command_has_serve_not_port(tmp: Path) -> None:
+    """Without the wrapper present, strata runs the engine directly.
+
+    The wrapper (serve/server.py) is the real HTTP server; when it is missing
+    the engine is still launched on its own, and it must not get a --port it
+    does not understand.
+    """
     d = make_strata_dir(tmp)
     build = Build(
         name="poly",
