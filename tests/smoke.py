@@ -35,13 +35,23 @@ def test_discovery(tmp: Path) -> tuple[Path, str]:
     return Path(found[0]), found[1]
 
 
-async def test_app() -> None:
+async def test_app(tmp: Path) -> None:
+    import os
+
+    os.environ["APPDATA"] = str(tmp / "appdata")
     from switcher.app import SwitcherApp
+    from switcher.config import Build, Config, Profile
 
     app = SwitcherApp()
+    app.config = Config(builds=[Build(name="b", path=str(tmp), profiles=[Profile(name="p")])])
     async with app.run_test() as pilot:
         await pilot.pause()
-        assert app.query_one("#build-list").index is None
+        app._reload_builds()
+        await pilot.pause()
+        build_list = app.query_one("#build-list")
+        profile_list = app.query_one("#profile-list")
+        assert build_list.index == 0, build_list.index
+        assert profile_list.index == 0, profile_list.index
     print("app compose ok")
 
 
@@ -50,5 +60,5 @@ if __name__ == "__main__":
         tmp = Path(d)
         test_config_roundtrip(tmp)
         test_discovery(tmp)
-        asyncio.run(test_app())
+        asyncio.run(test_app(tmp))
     print("all ok")

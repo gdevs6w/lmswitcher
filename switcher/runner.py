@@ -66,10 +66,12 @@ class ServerProcess:
         return cmd
 
     def _pump(self) -> None:
-        assert self.proc is not None and self.proc.stdout is not None
-        for line in self.proc.stdout:
+        proc = self.proc
+        if proc is None or proc.stdout is None:
+            return
+        for line in proc.stdout:
             self.lines.put(line.rstrip("\r\n"))
-        code = self.proc.wait()
+        code = proc.wait()
         self.lines.put(f"[process exited with code {code}]")
         self.lines.put(None)
 

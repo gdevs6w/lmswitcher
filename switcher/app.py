@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import shlex
+import time
 from pathlib import Path
 
 from rich.markup import escape
@@ -292,6 +293,10 @@ class SwitcherApp(App):
         self.server: ServerProcess | None = None
         self.current_build: Build | None = None
         self.models: list[ModelFile] = []
+        self._started_at: float = 0.0
+        self._stopped_by_user = True
+        self._last_log_tail: list[str] = []
+        self._log_lines = 0
 
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
@@ -313,6 +318,7 @@ class SwitcherApp(App):
         self.set_interval(0.2, self._drain_log)
         self.refresh_tags()
         self.load_models()
+        self.query_one("#build-list", ListView).focus()
 
     @work(exclusive=True, group="models")
     async def load_models(self) -> None:
@@ -349,15 +355,19 @@ class SwitcherApp(App):
         status = self.query_one("#status", Static)
         if self.server and self.server.running:
             state = health or "checking..."
+            uptime = int(time.monotonic() - self._started_at)
+            extra = f"  ·  {self._log_lines} log lines" if self._log_lines else ""
             status.update(
                 f"● {self.current_build.name} / {self.server.profile.name}  "
-                f"pid {self.server.pid}  :{self.server.profile.port}  {state}"
+                f"pid {self.server.pid}  :{self.server.profile.port}  "
+                f"{state}  {uptime}s{extra}"
             )
         else:
             extra = f"  ·  {len(self.models)} models" if self.config.model_dirs else ""
             status.update(f"○ idle{extra}")
 
     def _refresh_status(self) -> None:
+        self._check_for_early_exit()
         self._set_status()
         if self.server and self.server.running:
             self._check_health()
@@ -375,12 +385,17 @@ class SwitcherApp(App):
         log = self.query_one("#log", RichLog)
         for line in self.server.drain():
             log.write(line)
+            self._log_lines += 1
+            self._last_log_tail.append(line)
+            del self._last_log_tail[:-8]
 
     def _reload_builds(self) -> None:
         view = self.query_one("#build-list", ListView)
         view.clear()
         for build in self.config.builds:
             view.append(ListItem(Label(_build_markup(build))))
+        if self.config.builds and view.index is None:
+            view.index = 0
         self._reload_profiles()
 
     def _selected_build(self) -> Build | None:
@@ -406,10 +421,19 @@ class SwitcherApp(App):
             return
         for profile in build.profiles:
             view.append(ListItem(Label(_profile_summary(profile, build))))
+        if build.profiles and view.index is None:
+            view.index = 0
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
         if event.list_view.id == "build-list":
             self._reload_profiles()
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        if event.list_view.id == "build-list":
+            self.query_one("#profile-list", ListView).focus()
+            return
+        if event.list_view.id == "profile-list":
+            self.action_start()
 
     def on_paste(self, event: events.Paste) -> None:
         paths = existing_paths(parse_dropped_paths(event.text))
@@ -474,27 +498,48 @@ class SwitcherApp(App):
     def action_start(self) -> None:
         build = self._selected_build()
         profile = self._selected_profile()
-        if build is None or profile is None:
-            self.notify("Select build and profile", severity="warning")
+        if build is None:
+            self.notify("Select a build first", severity="warning")
+            return
+        if profile is None:
+            self.notify("Select a profile (Tab or Enter on the build)", severity="warning")
             return
         if self.server and self.server.running:
             self.notify("A server is already running", severity="warning")
             return
-        self.server = ServerProcess(build, profile)
+        server = ServerProcess(build, profile)
+        self.server = server
         self.current_build = build
+        self._started_at = time.monotonic()
+        self._stopped_by_user = False
+        self._log_lines = 0
+        self._last_log_tail = []
         self.query_one("#log", RichLog).clear()
         try:
-            cmd = self.server.start()
+            cmd = server.start()
         except Exception as exc:
             self.server = None
             self.notify(str(exc), severity="error")
             return
-        self.query_one("#log", RichLog).write(f"$ {describe_command(cmd)}")
-        self._set_status()
+        log = self.query_one("#log", RichLog)
+        log.write(f"$ {describe_command(cmd)}")
+        log.write(f"starting {build.name} / {profile.name} on :{profile.port} (pid {server.pid})")
+        self.notify(f"Starting {profile.name} on :{profile.port}")
+        self._set_status("starting...")
+
+    def _check_for_early_exit(self) -> None:
+        server = self.server
+        if server is None or server.running or self._stopped_by_user:
+            return
+        self._drain_log()
+        last = self._last_log_tail[-1] if self._last_log_tail else "no output"
+        self.notify(f"{server.profile.name} exited: {last}", severity="error", timeout=8)
+        self._stopped_by_user = True
 
     def action_stop(self) -> None:
         if not self.server:
             return
+        self._stopped_by_user = True
         self.server.stop()
         self.query_one("#log", RichLog).write("[stopped]")
         self._set_status()
@@ -507,6 +552,9 @@ class SwitcherApp(App):
         self.action_stop()
         self.server = ServerProcess(build, profile)
         self.current_build = build
+        self._started_at = time.monotonic()
+        self._stopped_by_user = False
+        self._log_lines = 0
         try:
             cmd = self.server.start()
         except Exception as exc:
@@ -514,7 +562,7 @@ class SwitcherApp(App):
             self.notify(str(exc), severity="error")
             return
         self.query_one("#log", RichLog).write(f"$ {describe_command(cmd)}")
-        self._set_status()
+        self._set_status("starting...")
 
     def action_refresh_tags(self) -> None:
         build = self._selected_build()
