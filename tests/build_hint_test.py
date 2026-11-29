@@ -1,7 +1,6 @@
 """Build form preview line must follow the selected engine."""
 
 import asyncio
-import tempfile
 
 import _isolate
 
@@ -46,6 +45,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as _d:
-        asyncio.run(asyncio.wait_for(main(), timeout=60))
+    asyncio.run(asyncio.wait_for(main(), timeout=60))
     print("all ok")

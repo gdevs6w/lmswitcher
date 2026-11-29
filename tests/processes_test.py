@@ -102,19 +102,22 @@ def test_list_servers_maps_build(tmp: Path) -> None:
     )
     try:
         cfg = Config(builds=[Build(name="engine", path=str(build_dir), binary="llama-server.exe")])
-        servers = None
+        mine = None
         for _ in range(60):
-            servers = list_servers(cfg)
-            if servers:
+            # Other engine processes may already be running on this machine
+            # (a real strata server, for example) -- match our own pid only.
+            for server in list_servers(cfg):
+                if server.pid == proc.pid:
+                    mine = server
+                    break
+            if mine is not None:
                 break
             time.sleep(0.05)
-        assert servers, "no server process detected"
-        server = servers[0]
-        print("detected:", server.pid, server.exe, server.port)
-        assert server.port == 18765
-        assert server.pid == proc.pid
+        assert mine is not None, "our server process was not detected"
+        print("detected:", mine.pid, mine.exe, mine.port)
+        assert mine.port == 18765
         # stop via the same helper the UI uses
-        assert stop_process(server.pid)
+        assert stop_process(mine.pid)
         proc.wait(timeout=5)
     finally:
         if proc.poll() is None:

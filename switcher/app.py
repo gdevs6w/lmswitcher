@@ -28,11 +28,18 @@ from textual.widgets import (
 from .config import Build, Config, Profile, config_path, load_config, save_config
 from .discovery import discover, discover_with
 from .drop import existing_paths, is_model_file, parse_dropped_paths
-from .engines import AUTO_ENGINE, all_engines, detect_engine, engine_choices, engine_spec
+from .engines import (
+    AUTO_ENGINE,
+    EngineSpec,
+    all_engines,
+    detect_engine,
+    engine_choices,
+    engine_spec,
+)
 from .models import ModelFile, scan_all
 from .models_screen import ModelsScreen
 from .processes_screen import ProcessesScreen
-from .runner import ServerProcess, describe_command
+from .runner import ServerProcess, describe_command, resolve_engine_spec
 from .tags import detect_info
 
 
@@ -227,13 +234,18 @@ class ProfileForm(ModalScreen[Profile | None]):
     def __init__(
         self,
         models: list[ModelFile] | None = None,
-        engine: str = AUTO_ENGINE,
+        engine: EngineSpec | str | None = None,
     ) -> None:
         super().__init__()
         self._done = False
         self._models = models or []
         self._model_path: str | None = None
-        self._spec = engine_spec(engine) if engine != AUTO_ENGINE else None
+        if isinstance(engine, EngineSpec):
+            self._spec: EngineSpec | None = engine
+        elif engine and engine != AUTO_ENGINE:
+            self._spec = engine_spec(engine)
+        else:
+            self._spec = None
 
     @property
     def _engine_label(self) -> str:
@@ -582,7 +594,7 @@ class SwitcherApp(App):
             self._reload_profiles()
             self.notify(f"Added profile {profile.name}")
 
-        self.push_screen(ProfileForm(self.models, build.engine), handle)
+        self.push_screen(ProfileForm(self.models, resolve_engine_spec(build)), handle)
 
     def action_start(self) -> None:
         build = self._selected_build()
