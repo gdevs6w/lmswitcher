@@ -1,0 +1,19 @@
+[project]
+name = "switcher"
+version = "0.1.0"
+description = "TUI for switching llama.cpp / strata builds and running llama-server with profiles"
+requires-python = ">=3.11"
+dependencies = [
+    "textual>=0.80",
+    "tomli-w>=1.0",
+]
+
+[project.scripts]
+switcher = "switcher.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["switcher*"]
