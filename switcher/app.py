@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import shlex
 from pathlib import Path
 
@@ -8,11 +10,11 @@ from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
     Footer,
-    Header,
     Input,
     Label,
     ListItem,
@@ -70,6 +72,8 @@ class BuildForm(ModalScreen[Build | None]):
         super().__init__()
         self._initial_path = initial_path
         self._result: Build | None = None
+        self._done = False
+        self._preview_timer = None
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
@@ -94,31 +98,57 @@ class BuildForm(ModalScreen[Build | None]):
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "path":
-            self._update_preview()
+            if self._preview_timer is not None:
+                self._preview_timer.stop()
+            self._preview_timer = self.set_timer(0.25, self._update_preview)
 
     def _update_preview(self) -> None:
+        if self._done:
+            return
+        if not self.query("#path-preview"):
+            return
         preview = self.query_one("#path-preview", Static)
         raw = self.query_one("#path", Input).value.strip()
         if not raw:
             preview.update("llama-server / llama-server.exe will be located automatically")
             return
-        found = discover(raw)
-        if found is None:
-            preview.update("✗ llama-server not found at this path")
+        preview.update("searching...")
+        self._run_preview(raw)
+
+    @work(exclusive=True, group="preview")
+    async def _run_preview(self, raw: str) -> None:
+        found = await asyncio.to_thread(discover, raw)
+        if self._done:
             return
-        directory, binary = found
-        preview.update(f"✓ {binary}  →  {directory}")
+        text = (
+            "✗ llama-server not found at this path"
+            if found is None
+            else f"✓ {found[1]}  →  {found[0]}"
+        )
+        with contextlib.suppress(NoMatches):
+            self.query_one("#path-preview", Static).update(text)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "cancel":
-            self.dismiss(None)
+            self._close(None)
             return
         self._submit()
 
     def on_input_submitted(self) -> None:
         self._submit()
 
+    def _close(self, result: Build | None) -> None:
+        if self._done or not self.is_attached:
+            return
+        self._done = True
+        if self._preview_timer is not None:
+            self._preview_timer.stop()
+            self._preview_timer = None
+        self.dismiss(result)
+
     def _submit(self) -> None:
+        if self._done:
+            return
         raw_path = self.query_one("#path", Input).value.strip()
         name = self.query_one("#name", Input).value.strip()
         if not raw_path:
@@ -134,14 +164,18 @@ class BuildForm(ModalScreen[Build | None]):
             path=directory,
             binary=binary,
         )
-        self.dismiss(self._result)
+        self._close(self._result)
 
     def action_cancel(self) -> None:
-        self.dismiss(None)
+        self._close(None)
 
 
 class ProfileForm(ModalScreen[Profile | None]):
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._done = False
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
@@ -155,14 +189,22 @@ class ProfileForm(ModalScreen[Profile | None]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "cancel":
-            self.dismiss(None)
+            self._close(None)
             return
         self._submit()
 
     def on_input_submitted(self) -> None:
         self._submit()
 
+    def _close(self, result: Profile | None) -> None:
+        if self._done or not self.is_attached:
+            return
+        self._done = True
+        self.dismiss(result)
+
     def _submit(self) -> None:
+        if self._done:
+            return
         name = self.query_one("#name", Input).value.strip()
         if not name:
             self.notify("Name is required", severity="error")
@@ -179,27 +221,29 @@ class ProfileForm(ModalScreen[Profile | None]):
         except ValueError as exc:
             self.notify(f"Bad args: {exc}", severity="error")
             return
-        self.dismiss(Profile(name=name, args=args, port=port))
+        self._close(Profile(name=name, args=args, port=port))
 
     def action_cancel(self) -> None:
-        self.dismiss(None)
+        self._close(None)
 
 
 class SwitcherApp(App):
     CSS = """
-    Screen { layout: vertical; }
+    Screen { layout: vertical; background: $background; }
     #main { height: 1fr; }
-    #builds { width: 38%; border: round $primary; }
-    #profiles { width: 1fr; border: round $secondary; }
-    #log { height: 12; border: round $accent; }
-    .dialog { width: 70; height: auto; padding: 1 2; border: thick $accent; background: $surface; }
+    #builds { width: 40%; }
+    #profiles { width: 1fr; }
+    #builds > .pane-title, #profiles > .pane-title { color: $text-muted; padding: 0 1; }
+    #log { height: 10; }
+    .dialog { width: 70; height: auto; padding: 1 2; background: $surface; }
     .dialog-title { text-style: bold; padding-bottom: 1; }
     .dialog-hint { color: $text-muted; padding: 0 1; height: auto; }
     .dialog-buttons { height: auto; align: right middle; padding-top: 1; }
     .dialog-buttons Button { margin-left: 1; }
-    .pane-title { text-style: bold; padding: 0 1; }
-    ListView { height: 1fr; }
-    #status { height: 2; padding: 0 1; }
+    ListView { height: 1fr; background: transparent; }
+    ListView > ListItem { padding: 0 1; }
+    #status { height: 1; color: $text-muted; padding: 0 1; }
+    #log { padding: 0 1; background: transparent; }
     """
 
     BINDINGS = [
@@ -220,14 +264,13 @@ class SwitcherApp(App):
         self.current_build: Build | None = None
 
     def compose(self) -> ComposeResult:
-        yield Header(show_clock=True)
         with Vertical(id="main"):
             with Horizontal():
                 with Vertical(id="builds"):
-                    yield Static("Builds", classes="pane-title")
+                    yield Static("builds", classes="pane-title")
                     yield ListView(id="build-list")
                 with Vertical(id="profiles"):
-                    yield Static("Profiles", classes="pane-title")
+                    yield Static("profiles", classes="pane-title")
                     yield ListView(id="profile-list")
             yield Static("", id="status")
             yield RichLog(id="log", wrap=True, markup=False, highlight=False)
@@ -240,38 +283,48 @@ class SwitcherApp(App):
         self.set_interval(0.2, self._drain_log)
         self.refresh_tags()
 
-    @work(thread=True, exclusive=True, group="tags")
-    def refresh_tags(self, only_name: str | None = None) -> None:
+    @work(exclusive=True, group="tags")
+    async def refresh_tags(self, only_name: str | None = None) -> None:
         changed = False
         for build in list(self.config.builds):
             if only_name is not None and build.name != only_name:
                 continue
             if only_name is None and build.tags:
                 continue
-            info = detect_info(build.path, build.binary)
-            if info.tags() and info.tags() != build.tags:
-                build.tags = info.tags()
+            info = await asyncio.to_thread(detect_info, build.path, build.binary)
+            tags = info.tags()
+            if tags and tags != build.tags:
+                build.tags = tags
                 changed = True
         if changed:
-            save_config(self.config)
-            self.call_from_thread(self._reload_builds)
+            await asyncio.to_thread(save_config, self.config)
+            self._reload_builds()
 
     def notify_config(self) -> None:
         self.notify(f"Config: {config_path()}")
 
-    def _set_status(self) -> None:
+    def _set_status(self, health: str | None = None) -> None:
         status = self.query_one("#status", Static)
         if self.server and self.server.running:
-            health = "healthy" if self.server.health() else "starting..."
+            state = health or "checking..."
             status.update(
                 f"● {self.current_build.name} / {self.server.profile.name}  "
-                f"pid {self.server.pid}  :{self.server.profile.port}  {health}"
+                f"pid {self.server.pid}  :{self.server.profile.port}  {state}"
             )
         else:
             status.update("○ idle")
 
     def _refresh_status(self) -> None:
         self._set_status()
+        if self.server and self.server.running:
+            self._check_health()
+
+    @work(exclusive=True, group="health")
+    async def _check_health(self) -> None:
+        assert self.server is not None
+        ok = await self.server.health_async()
+        if self.server and self.server.running:
+            self._set_status("healthy" if ok else "starting...")
 
     def _drain_log(self) -> None:
         if not self.server:

@@ -32,13 +32,19 @@ def test_parser(tmp: Path) -> None:
     print("parser ok")
 
 
-async def wait_for(pilot, predicate, timeout: float = 2.0) -> bool:
+async def wait_for(pilot, predicate, timeout: float = 3.0) -> bool:
     deadline = asyncio.get_event_loop().time() + timeout
     while asyncio.get_event_loop().time() < deadline:
-        if predicate():
-            return True
+        try:
+            if predicate():
+                return True
+        except Exception:
+            pass
         await pilot.pause(0.02)
-    return predicate()
+    try:
+        return predicate()
+    except Exception:
+        return False
 
 
 async def test_drop_opens_form(tmp: Path) -> None:
@@ -55,10 +61,10 @@ async def test_drop_opens_form(tmp: Path) -> None:
         assert await wait_for(pilot, lambda: isinstance(app.screen, BuildForm)), app.screen
         assert await wait_for(
             pilot, lambda: str(tmp / "llama") in app.screen.query_one("#path").value
-        ), app.screen.query_one("#path").value
+        ), "path not prefilled"
         assert await wait_for(
             pilot, lambda: "llama-server.exe" in str(app.screen.query_one("#path-preview").content)
-        ), app.screen.query_one("#path-preview").content
+        ), "preview missing"
     print("drop opens form ok")
 
 

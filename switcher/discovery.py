@@ -1,8 +1,19 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 BINARY_NAMES = ("llama-server", "llama-server.exe")
+
+SEARCH_SUBDIRS = ("", "build/bin", "build/Release", "bin", "build")
+
+MAX_SCAN_ENTRIES = 20_000
+
+
+def _names(binary: str) -> tuple[str, ...]:
+    if binary.lower().endswith(".exe"):
+        return (binary, binary[:-4])
+    return (binary, f"{binary}.exe")
 
 
 def resolve_binary(path: str, binary: str = "llama-server") -> Path | None:
@@ -12,15 +23,33 @@ def resolve_binary(path: str, binary: str = "llama-server") -> Path | None:
     if not root.is_dir():
         return None
 
-    names = (binary, f"{binary}.exe") if not binary.endswith(".exe") else (binary,)
+    names = _names(binary)
     for name in names:
         candidate = root / name
         if candidate.is_file():
             return candidate
 
-    for candidate in sorted(root.rglob("*")):
-        if candidate.is_file() and candidate.name in names:
-            return candidate
+    return _scan(root, names)
+
+
+def _scan(root: Path, names: tuple[str, ...]) -> Path | None:
+    """Breadth-first, depth- and entry-limited search for the binary."""
+    budget = MAX_SCAN_ENTRIES
+    queue: list[tuple[Path, int]] = [(root, 0)]
+    while queue:
+        directory, depth = queue.pop(0)
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    budget -= 1
+                    if budget <= 0:
+                        return None
+                    if entry.is_file(follow_symlinks=False) and entry.name in names:
+                        return Path(entry.path)
+                    if depth < 4 and entry.is_dir(follow_symlinks=False):
+                        queue.append((Path(entry.path), depth + 1))
+        except OSError:
+            continue
     return None
 
 
@@ -31,9 +60,16 @@ def discover(path: str) -> tuple[str, str] | None:
     if not root.is_dir():
         return None
 
-    for sub in ("", "build/bin", "build/Release", "bin", "build"):
+    for sub in SEARCH_SUBDIRS:
         directory = root / sub if sub else root
-        found = resolve_binary(str(directory))
-        if found is not None:
-            return str(found.parent), found.name
+        if not directory.is_dir():
+            continue
+        for name in _names("llama-server"):
+            candidate = directory / name
+            if candidate.is_file():
+                return str(directory), candidate.name
+
+    found = _scan(root, _names("llama-server"))
+    if found is not None:
+        return str(found.parent), found.name
     return None

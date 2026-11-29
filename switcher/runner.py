@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import queue
 import shlex
@@ -98,10 +99,13 @@ class ServerProcess:
     def health(self) -> bool:
         url = f"http://127.0.0.1:{self.profile.port}/health"
         try:
-            with urllib.request.urlopen(url, timeout=0.8) as response:
+            with urllib.request.urlopen(url, timeout=0.5) as response:
                 return 200 <= response.status < 300
         except Exception:
             return False
+
+    async def health_async(self) -> bool:
+        return await asyncio.to_thread(self.health)
 
 
 def describe_command(cmd: list[str]) -> str:
