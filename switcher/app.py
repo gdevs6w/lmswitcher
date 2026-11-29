@@ -285,6 +285,7 @@ class SwitcherApp(App):
         Binding("d", "delete", "Delete"),
         Binding("t", "refresh_tags", "Tags"),
         Binding("m", "models", "Models"),
+        Binding("v", "preview", "Dry run"),
     ]
 
     def __init__(self) -> None:
@@ -517,15 +518,38 @@ class SwitcherApp(App):
         self.query_one("#log", RichLog).clear()
         try:
             cmd = server.start()
+        except ValueError as exc:
+            self.server = None
+            log = self.query_one("#log", RichLog)
+            log.write(f"$ cannot start {profile.name}")
+            for problem in str(exc).split("; "):
+                log.write(f"  ✗ {problem}")
+            self.notify("Unsupported flags - see log", severity="error", timeout=8)
+            return
         except Exception as exc:
             self.server = None
             self.notify(str(exc), severity="error")
             return
         log = self.query_one("#log", RichLog)
         log.write(f"$ {describe_command(cmd)}")
-        log.write(f"starting {build.name} / {profile.name} on :{profile.port} (pid {server.pid})")
-        self.notify(f"Starting {profile.name} on :{profile.port}")
+        log.write(f"starting {build.name} / {profile.name} (pid {server.pid})")
+        self.notify(f"Starting {profile.name}")
         self._set_status("starting...")
+
+    def action_preview(self) -> None:
+        """Show the exact command for the selection without running it."""
+        build = self._selected_build()
+        profile = self._selected_profile()
+        if build is None or profile is None:
+            self.notify("Select a build and a profile", severity="warning")
+            return
+        cmd, problems = ServerProcess(build, profile).preview()
+        log = self.query_one("#log", RichLog)
+        log.write(f"$ {describe_command(cmd) if cmd else '(not found)'}")
+        for problem in problems:
+            log.write(f"  ✗ {problem}")
+        if not problems:
+            self.notify("Command OK (dry run)")
 
     def _check_for_early_exit(self) -> None:
         server = self.server

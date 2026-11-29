@@ -23,6 +23,8 @@ class Profile:
     args: list[str] = field(default_factory=list)
     port: int = 8080
     env: dict[str, str] = field(default_factory=dict)
+    flags: dict[str, object] = field(default_factory=dict)
+    extra_args: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -47,6 +49,8 @@ def _profile_from_dict(raw: dict) -> Profile:
         args=list(raw.get("args", [])),
         port=int(raw.get("port", 8080)),
         env=dict(raw.get("env", {})),
+        flags=dict(raw.get("flags", {})),
+        extra_args=list(raw.get("extra_args", [])),
     )
 
 
@@ -84,7 +88,14 @@ def save_config(config: Config, path: Path | None = None) -> Path:
                 "env": build.env,
                 "tags": build.tags,
                 "profile": [
-                    {"name": p.name, "args": p.args, "port": p.port, "env": p.env}
+                    {
+                        "name": p.name,
+                        "args": p.args,
+                        "port": p.port,
+                        "env": p.env,
+                        "flags": p.flags,
+                        "extra_args": p.extra_args,
+                    }
                     for p in build.profiles
                 ],
             }
