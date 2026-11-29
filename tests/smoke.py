@@ -2,8 +2,12 @@ import asyncio
 import tempfile
 from pathlib import Path
 
-from switcher.config import Build, Config, Profile, load_config, save_config
-from switcher.discovery import discover
+import _isolate
+
+_isolate.self_check()
+
+from switcher.config import Build, Config, Profile, load_config, save_config  # noqa: E402
+from switcher.discovery import discover  # noqa: E402
 
 
 def test_config_roundtrip(tmp: Path) -> None:
@@ -36,9 +40,6 @@ def test_discovery(tmp: Path) -> tuple[Path, str]:
 
 
 async def test_app(tmp: Path) -> None:
-    import os
-
-    os.environ["APPDATA"] = str(tmp / "appdata")
     from switcher.app import SwitcherApp
     from switcher.config import Build, Config, Profile
 

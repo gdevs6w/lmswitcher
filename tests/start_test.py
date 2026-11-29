@@ -1,11 +1,11 @@
 import asyncio
-import os
 import sys
 import tempfile
 from pathlib import Path
 
-tmp_root = Path(tempfile.mkdtemp())
-os.environ["APPDATA"] = str(tmp_root / "appdata")
+import _isolate
+
+_isolate.self_check()
 
 from textual.widgets import ListView  # noqa: E402
 

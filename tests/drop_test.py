@@ -2,8 +2,12 @@ import asyncio
 import tempfile
 from pathlib import Path
 
-from switcher.app import BuildForm, SwitcherApp
-from switcher.drop import parse_dropped_paths
+import _isolate
+
+_isolate.self_check()
+
+from switcher.app import BuildForm, SwitcherApp  # noqa: E402
+from switcher.drop import parse_dropped_paths  # noqa: E402
 
 
 def test_parser(tmp: Path) -> None:

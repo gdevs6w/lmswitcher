@@ -1,14 +1,13 @@
 """Persistence + process-scanning tests."""
 
 import asyncio
-import os
 import sys
 import tempfile
 from pathlib import Path
 
-tmp_root = Path(tempfile.mkdtemp())
-os.environ["APPDATA"] = str(tmp_root / "appdata")
-os.environ["SWITCHER_CACHE_DIR"] = str(tmp_root / "cache")
+import _isolate
+
+_isolate.self_check()
 
 from switcher.config import Build, Config, Profile, load_config, save_config  # noqa: E402
 from switcher.processes import (  # noqa: E402

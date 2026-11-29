@@ -15,13 +15,13 @@ removed. Use `run_test` exit or plain `await asyncio.sleep(0)` instead.
 """
 
 import asyncio
-import os
 import tempfile
 import time
 from pathlib import Path
 
-tmp_root = Path(tempfile.mkdtemp())
-os.environ["APPDATA"] = str(tmp_root / "appdata")
+import _isolate
+
+_isolate.self_check()
 
 from textual.widgets import Input  # noqa: E402
 

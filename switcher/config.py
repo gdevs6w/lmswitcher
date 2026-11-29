@@ -10,6 +10,11 @@ import tomli_w
 
 
 def config_path() -> Path:
+    # Explicit override first: tests and portable installs must never touch the
+    # user's real config.
+    override = os.environ.get("SWITCHER_CONFIG")
+    if override:
+        return Path(override)
     if sys.platform == "win32":
         base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
     else:

@@ -1,10 +1,10 @@
 import asyncio
-import os
 import tempfile
 from pathlib import Path
 
-tmp_root = Path(tempfile.mkdtemp())
-os.environ["APPDATA"] = str(tmp_root / "appdata")
+import _isolate
+
+_isolate.self_check()
 
 from textual.events import Paste  # noqa: E402
 
@@ -156,4 +156,3 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as d:
         asyncio.run(asyncio.wait_for(main(Path(d)), timeout=120))
     print("all ok")
-    print("tmp:", tmp_root)

@@ -1,12 +1,11 @@
 """Strata-specific detection tests, driven by the real PolyStrata layout."""
 
-import os
 import tempfile
 from pathlib import Path
 
-tmp_root = Path(tempfile.mkdtemp())
-os.environ["APPDATA"] = str(tmp_root / "appdata")
-os.environ["SWITCHER_CACHE_DIR"] = str(tmp_root / "cache")
+import _isolate
+
+_isolate.self_check()
 
 from switcher.config import Build, Profile  # noqa: E402
 from switcher.discovery import discover_with  # noqa: E402

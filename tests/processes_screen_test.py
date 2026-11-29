@@ -1,11 +1,10 @@
 import asyncio
-import os
 import tempfile
 from pathlib import Path
 
-tmp_root = Path(tempfile.mkdtemp())
-os.environ["APPDATA"] = str(tmp_root / "appdata")
-os.environ["SWITCHER_CACHE_DIR"] = str(tmp_root / "cache")
+import _isolate
+
+_isolate.self_check()
 
 from textual.widgets import DataTable  # noqa: E402
 
