@@ -3,6 +3,7 @@ from __future__ import annotations
 import shlex
 from pathlib import Path
 
+from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
@@ -21,6 +22,7 @@ from textual.widgets import (
 
 from .config import Build, Config, Profile, config_path, load_config, save_config
 from .discovery import discover
+from .drop import existing_paths, is_model_file, parse_dropped_paths
 from .runner import ServerProcess, describe_command
 
 
@@ -34,18 +36,48 @@ def _profile_summary(profile: Profile, build: Build) -> str:
 class BuildForm(ModalScreen[Build | None]):
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
-    def __init__(self) -> None:
+    def __init__(self, initial_path: str = "") -> None:
         super().__init__()
+        self._initial_path = initial_path
         self._result: Build | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
             yield Label("Add build", classes="dialog-title")
-            yield Input(placeholder="Path to llama.cpp checkout or build/bin", id="path")
+            yield Input(
+                value=self._initial_path,
+                placeholder="Path to llama.cpp checkout or build/bin (drop or paste)",
+                id="path",
+            )
+            yield Static("", id="path-preview", classes="dialog-hint")
             yield Input(placeholder="Name (optional)", id="name")
             with Horizontal(classes="dialog-buttons"):
                 yield Button("Add", variant="primary", id="ok")
                 yield Button("Cancel", id="cancel")
+
+    def on_mount(self) -> None:
+        self.call_after_refresh(self._init_form)
+
+    def _init_form(self) -> None:
+        self._update_preview()
+        self.query_one("#path", Input).focus()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "path":
+            self._update_preview()
+
+    def _update_preview(self) -> None:
+        preview = self.query_one("#path-preview", Static)
+        raw = self.query_one("#path", Input).value.strip()
+        if not raw:
+            preview.update("llama-server / llama-server.exe will be located automatically")
+            return
+        found = discover(raw)
+        if found is None:
+            preview.update("✗ llama-server not found at this path")
+            return
+        directory, binary = found
+        preview.update(f"✓ {binary}  →  {directory}")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "cancel":
@@ -132,6 +164,7 @@ class SwitcherApp(App):
     #log { height: 12; border: round $accent; }
     .dialog { width: 70; height: auto; padding: 1 2; border: thick $accent; background: $surface; }
     .dialog-title { text-style: bold; padding-bottom: 1; }
+    .dialog-hint { color: $text-muted; padding: 0 1; height: auto; }
     .dialog-buttons { height: auto; align: right middle; padding-top: 1; }
     .dialog-buttons Button { margin-left: 1; }
     .pane-title { text-style: bold; padding: 0 1; }
@@ -203,7 +236,7 @@ class SwitcherApp(App):
         view = self.query_one("#build-list", ListView)
         view.clear()
         for build in self.config.builds:
-            view.append(ListItem(Label(build.name), id=build.name))
+            view.append(ListItem(Label(build.name)))
         self._reload_profiles()
 
     def _selected_build(self) -> Build | None:
@@ -234,7 +267,36 @@ class SwitcherApp(App):
         if event.list_view.id == "build-list":
             self._reload_profiles()
 
-    def action_add_build(self) -> None:
+    def on_paste(self, event: events.Paste) -> None:
+        paths = existing_paths(parse_dropped_paths(event.text))
+        if not paths:
+            return
+        if self.screen is not self.screen_stack[0]:
+            return
+        directories = [p for p in paths if p.is_dir()]
+        models = [p for p in paths if is_model_file(p)]
+        if directories and not models:
+            self.action_add_build(str(directories[0]))
+        elif models and not directories:
+            self._add_model_profile(models)
+        else:
+            self.action_add_build(str(paths[0]))
+
+    def _add_model_profile(self, models: list[Path]) -> None:
+        build = self._selected_build()
+        if build is None:
+            self.notify("Select a build first, then drop the model", severity="warning")
+            return
+        for model in models:
+            name = model.stem
+            if any(p.name == name for p in build.profiles):
+                name = f"{name}-{len(build.profiles) + 1}"
+            build.profiles.append(Profile(name=name, args=["-m", str(model)]))
+        save_config(self.config)
+        self._reload_profiles()
+        self.notify(f"Added {len(models)} profile(s) from dropped model(s)")
+
+    def action_add_build(self, initial_path: str = "") -> None:
         def handle(build: Build | None) -> None:
             if build is None:
                 return
@@ -246,7 +308,7 @@ class SwitcherApp(App):
             self._reload_builds()
             self.notify(f"Added {build.name}")
 
-        self.push_screen(BuildForm(), handle)
+        self.push_screen(BuildForm(initial_path), handle)
 
     def action_add_profile(self) -> None:
         build = self._selected_build()

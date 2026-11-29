@@ -33,6 +33,17 @@ python -m venv .venv
 Бинарник (`llama-server` / `llama-server.exe`) ищется автоматически в самом пути,
 `build/bin`, `build/Release`, `bin`, `build` и рекурсивно.
 
+## Drag & drop
+
+Перетащи путь в окно терминала — TUI перехватит вставку:
+
+- каталог (чекаут или `build/bin`) → откроется форма «Add build» с уже заполненным путём и
+  живым превью найденного `llama-server`;
+- `.gguf` → добавится профиль (`-m <модель>`) к выбранному билду.
+
+Понимает кавычки Windows Terminal (`"C:\path with spaces"`), PowerShell (`& 'C:\...'`),
+`file://` URI и несколько путей сразу. Внутри поля ввода обычная вставка работает как раньше.
+
 ## Конфиг
 
 `%APPDATA%\switcher\config.toml` (Windows) или `~/.config/switcher/config.toml`.
