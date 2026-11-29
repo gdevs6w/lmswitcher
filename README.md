@@ -121,6 +121,23 @@ flash-attn = true
 профили (`flags`, `extra_args`, `port`, `env`), `model_dirs`. Кэш возможностей движков —
 в `~/.cache/switcher/engines.json` (по mtime/size бинарника), его можно снести в любой момент.
 
+## Движки
+
+Движки отличаются не только флагами, но и CLI. Поддержаны:
+
+| | llama.cpp | strata |
+|---|---|---|
+| бинарник | `llama-server(.exe)` | `strata-poly.exe`, `strata-vision.exe`, `strata(.exe)` |
+| модель | `-m/--model` | `--model` |
+| контекст | `-c/--ctx-size` | `--max-context` |
+| сервер | по умолчанию | `--serve` |
+| порт/хост | `--port`/`--host` | нет (в конфиг не подставляются) |
+| версия | `build-info.cpp` / `--version` | `BUILD.json` |
+
+Возможности каждого бинарника читаются из его `--help` (поддерживаются оба
+формата — один флаг на строку и несколько; у strata ещё и продолжения описаний).
+Поэтому `--gpu-layers` для strata отклоняется, а `--max-context` для llama.cpp — тоже.
+
 ## Drag & drop
 
 Перетащи путь в окно терминала — TUI перехватит вставку:

@@ -93,13 +93,17 @@ def plan(build: Build, profile: Profile) -> tuple[Engine | None, LaunchSpec]:
         extra_args=profile.extra_args,
         engine=engine,
     )
-    # Only inject defaults for servers: a plain `python -c ...` style profile is
-    # a valid escape hatch and must not grow --host/--port flags.
+    # Only inject host/port for engines that actually accept them. Strata
+    # toggles server mode with --serve and has no --port/--host at all.
     if _looks_like_server(engine, flags):
-        if "port" not in spec.flags and profile.port:
-            spec.flags["port"] = profile.port
-        if "host" not in spec.flags:
-            spec.flags["host"] = "127.0.0.1"
+        if engine is not None and not engine.needs_host_port:
+            if engine.supports("serve") and not any(name == "serve" for name in spec.flags):
+                spec.flags["serve"] = True
+        else:
+            if "port" not in spec.flags and profile.port:
+                spec.flags["port"] = profile.port
+            if "host" not in spec.flags:
+                spec.flags["host"] = "127.0.0.1"
     return engine, spec
 
 
