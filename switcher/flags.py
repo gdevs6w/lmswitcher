@@ -45,6 +45,7 @@ _PLACEHOLDER_RE = re.compile(r"^[A-Za-z][\w,.<>|/-]*$")
 _BRACKET_RE = re.compile(r"^\[[^\]]*\]$")
 _COLUMN_SPLIT_RE = re.compile(r"\s{2,}")
 
+# Parsing heuristics, not engine data: `--help` only gives a placeholder name.
 _INT_PLACEHOLDERS = {"N", "SIZE", "COUNT", "NUM", "MAX", "MIN", "LEVEL", "PORT", "SEED", "K", "ID"}
 _PATH_MARKERS = ("FNAME", "PATH", "FILE", "DIR", "NAME")
 
@@ -182,55 +183,6 @@ def parse_help(text: str) -> dict[str, FlagSpec]:
     return specs
 
 
-def _seed(name: str, *aliases: str, **kwargs: object) -> FlagSpec:
-    return FlagSpec(name=normalize(name), aliases=aliases, **kwargs)  # type: ignore[arg-type]
-
-
-SEED_SPECS: dict[str, FlagSpec] = {
-    spec.name: spec
-    for spec in [
-        _seed("model", "-m", value_type="path"),
-        _seed("ctx-size", "-c", value_type="int", default=4096),
-        _seed("predict", "-n", "--n-predict", value_type="int", default=-1),
-        _seed("gpu-layers", "-ngl", "--n-gpu-layers", value_type="int", default=0),
-        _seed("batch-size", "-b", value_type="int", default=2048),
-        _seed("ubatch-size", "-ub", value_type="int", default=512),
-        _seed("threads", "-t", value_type="int"),
-        _seed("threads-batch", "-tb", value_type="int"),
-        _seed("parallel", "-np", value_type="int", default=1),
-        _seed("flash-attn", kind="bool", optional_value=True),
-        _seed("jinja", kind="bool"),
-        _seed("cont-batching", "-cb", kind="bool"),
-        _seed("embedding", kind="bool"),
-        _seed("no-mmap", kind="bool"),
-        _seed("mlock", kind="bool"),
-        _seed("no-warmup", kind="bool"),
-        _seed("metrics", kind="bool"),
-        _seed("slots", kind="bool"),
-        _seed("alias", "-a"),
-        _seed("host", value_type="str", default="127.0.0.1"),
-        _seed("port", "-p", value_type="int", default=8080),
-        _seed("api-key", value_type="str"),
-        _seed("chat-template", value_type="str"),
-        _seed("reasoning-format", value_type="str"),
-        _seed("cache-type-k", "-ctk", value_type="str"),
-        _seed("cache-type-v", "-ctv", value_type="str"),
-        _seed("rope-freq-base", value_type="float"),
-        _seed("rope-freq-scale", value_type="float"),
-        _seed("split-mode", "-sm", value_type="str"),
-        _seed("main-gpu", "-mg", value_type="int"),
-        _seed("tensor-split", "-ts", value_type="str"),
-        _seed("draft-model", "-md", value_type="path"),
-        _seed("draft-max", "-cd", "--draft", value_type="int"),
-        _seed("temp", value_type="float"),
-        _seed("top-k", value_type="int"),
-        _seed("top-p", value_type="float"),
-        _seed("min-p", value_type="float"),
-        _seed("repeat-penalty", value_type="float"),
-    ]
-}
-
-
 def merge_specs(base: dict[str, FlagSpec], override: dict[str, FlagSpec]) -> dict[str, FlagSpec]:
     """Merge parsed `--help` specs over the seed.
 
@@ -256,80 +208,3 @@ def merge_specs(base: dict[str, FlagSpec], override: dict[str, FlagSpec]) -> dic
             help=parsed.help or known.help,
         )
     return merged
-
-
-def _strata(name: str, **kwargs: object) -> FlagSpec:
-    return FlagSpec(name=normalize(name), **kwargs)  # type: ignore[arg-type]
-
-
-#: Strata is a different CLI from llama.cpp: it has no ``-c``/``--ctx-size``,
-#: no ``--port``/``--host``, and a server mode toggled by ``--serve``.
-STRATA_SPECS: dict[str, FlagSpec] = {
-    spec.name: spec
-    for spec in [
-        _strata("model", value_type="path"),
-        _strata("serve", kind="bool"),
-        _strata("tokens", value_type="str"),
-        _strata("max-new", value_type="int"),
-        _strata("max-context", value_type="int", default=8192),
-        _strata("threads", value_type="int"),
-        _strata("vram-reserve-mib", value_type="int"),
-        _strata("vram-pool", kind="bool"),
-        _strata("layer-split", value_type="str"),
-        _strata("expert-gpu", value_type="int"),
-        _strata("expert-gpu-reserve-mib", value_type="int"),
-        _strata("expert-profile", value_type="path"),
-        _strata("no-gpu-experts", kind="bool"),
-        _strata("any-node", kind="bool"),
-        _strata("window", value_type="int"),
-        _strata("lookup", value_type="int"),
-        _strata("no-draft", kind="bool"),
-        _strata("draft-model", value_type="path"),
-        _strata("draft-vocab", value_type="int"),
-        _strata("no-graphs", kind="bool"),
-        _strata("kv-whole", kind="bool"),
-        _strata("kv-resident", value_type="int"),
-        _strata("kv", value_type="str"),
-        _strata("expert-swaps", value_type="int"),
-        _strata("ram-experts-mib", value_type="int"),
-        _strata("lock-experts", kind="bool"),
-        _strata("prompt-batch", value_type="int"),
-        _strata("stage-mib", value_type="int"),
-        _strata("stage-ahead", value_type="int"),
-        _strata("stage-read-mib", value_type="int"),
-        _strata("cpu-share", value_type="float"),
-        _strata("prompt-cache", value_type="int"),
-        _strata("prompt-cache-every", value_type="int"),
-        _strata("conversation-cache-mib", value_type="int"),
-        _strata("conversation-cache-slots", value_type="int"),
-        _strata("conversation-cache-min-tokens", value_type="int"),
-        _strata("conversation-cache-min-free-mib", value_type="int"),
-        _strata("pinned-session", value_type="path"),
-        _strata("pin-dir", value_type="path"),
-        _strata("pin-cache-mib", value_type="int"),
-        _strata("batch", value_type="int"),
-        _strata("slots", value_type="int"),
-        _strata("batch-mtp", kind="bool"),
-        _strata("check-batch", value_type="int"),
-        _strata("check-stagger", kind="bool"),
-        _strata("eos-ids", value_type="str"),
-        _strata("temperature", value_type="float"),
-        _strata("top-k", value_type="int"),
-        _strata("top-p", value_type="float"),
-        _strata("min-p", value_type="float"),
-        _strata("seed", value_type="int"),
-        _strata("images", value_type="path"),
-        _strata("image-pad", value_type="str"),
-        _strata("dump-layers", kind="bool"),
-        _strata("top-probs", value_type="int"),
-        _strata("follow", value_type="str"),
-        _strata("tail-skip", value_type="int"),
-        _strata("route-top", value_type="int"),
-        _strata("attn-requant", value_type="str"),
-        _strata("loop-bf16", kind="bool"),
-        _strata("loopcd-hidden", value_type="float"),
-        _strata("prompt-int8", kind="bool"),
-        _strata("skip-weight", value_type="float"),
-        _strata("cache-bias", value_type="float"),
-    ]
-}

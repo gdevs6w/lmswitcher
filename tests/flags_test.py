@@ -3,8 +3,8 @@ import tempfile
 from pathlib import Path
 
 from switcher.config import Build, Profile
-from switcher.engines import Engine, LlamaCppAdapter, load_engine
-from switcher.flags import SEED_SPECS, merge_specs, parse_help
+from switcher.engines import Engine, engine_spec, load_engine, load_seed
+from switcher.flags import merge_specs, parse_help
 from switcher.runner import ServerProcess, plan
 from switcher.spec import build_argv, check, errors, render_flags, resolve
 
@@ -41,14 +41,19 @@ def test_parse_help() -> None:
     assert specs["metrics"].kind == "bool"
     # placeholder `N` is ambiguous: parsed as int, corrected by the seed on merge
     assert specs["temp"].value_type == "int"
-    merged = merge_specs(SEED_SPECS, specs)
+    merged = merge_specs(load_seed("llama"), specs)
     assert merged["temp"].value_type == "float", merged["temp"]
     assert merged["metrics"].kind == "bool"
     print("parse_help ok:", len(specs))
 
 
 def test_render() -> None:
-    engine = Engine(family="llama.cpp", binary=Path("llama-server"), specs=parse_help(FAKE_HELP))
+    parsed = parse_help(FAKE_HELP)
+    specs = dict(load_seed("llama"))
+    # `--help` is authoritative for existence; keep its parsed entries too.
+    for name, spec in parsed.items():
+        specs.setdefault(name, spec)
+    engine = Engine(family="llama.cpp", binary=Path("llama-server"), specs=specs)
     spec = resolve(
         preset="fast",
         profile_flags={"model": "a.gguf", "ctx-size": 8192, "gpu-layers": 99, "jinja": True},
@@ -92,9 +97,10 @@ def test_validation() -> None:
 
 
 def test_seed_has_common_flags() -> None:
+    seed = load_seed("llama")
     for name in ("model", "ctx-size", "gpu-layers", "flash-attn", "host", "port"):
-        assert name in SEED_SPECS, name
-    assert SEED_SPECS["flash-attn"].kind == "bool"
+        assert name in seed, name
+    assert seed["flash-attn"].kind == "bool"
     print("seed ok")
 
 
@@ -126,7 +132,7 @@ def make_fake_binary(tmp: Path) -> Path:
 
 def test_engine_from_binary(tmp: Path) -> None:
     script = make_fake_binary(tmp)
-    engine = load_engine(LlamaCppAdapter(), str(tmp), script.name)
+    engine = load_engine(engine_spec("llama.cpp"), str(tmp), script.name)
     assert engine is not None
     assert engine.source == "help"
     assert engine.supports("ctx-size")
@@ -137,7 +143,7 @@ def test_engine_from_binary(tmp: Path) -> None:
 
 def test_plan_and_preview(tmp: Path) -> None:
     script = make_fake_binary(tmp)
-    build = Build(name="fake", path=str(script), binary=script.name)
+    build = Build(name="fake", path=str(script), binary=script.name, engine="llama.cpp")
     profile = Profile(
         name="p",
         flags={"model": "C:/m/a.gguf", "ctx-size": 8192, "flash-attn": True},
@@ -160,7 +166,7 @@ def test_plan_and_preview(tmp: Path) -> None:
 
 def test_legacy_args_migrated(tmp: Path) -> None:
     script = make_fake_binary(tmp)
-    build = Build(name="fake", path=str(script), binary=script.name)
+    build = Build(name="fake", path=str(script), binary=script.name, engine="llama.cpp")
     profile = Profile(name="legacy", args=["-m", "old.gguf", "-c", "4096", "--jinja"], port=8081)
     server = ServerProcess(build, profile)
     cmd = server.command()
@@ -174,7 +180,7 @@ def test_legacy_args_migrated(tmp: Path) -> None:
 
 def test_unknown_flag_blocks_start(tmp: Path) -> None:
     script = make_fake_binary(tmp)
-    build = Build(name="fake", path=str(script), binary=script.name)
+    build = Build(name="fake", path=str(script), binary=script.name, engine="llama.cpp")
     profile = Profile(name="bad", flags={"totally-bogus": 1})
     server = ServerProcess(build, profile)
     try:

@@ -20,17 +20,14 @@ except ImportError:  # pragma: no cover - psutil is a hard dependency of the UI
 
 from .config import Config
 from .discovery import resolve_binary
+from .engines import process_names
 
-#: Process names we consider engine servers (without extension).
-PROCESS_NAMES = {
-    "llama-server",
-    "llama_server",
-    "server",
-    "strata",
-    "strata-server",
-    "strata_server",
-    "llama-cli",
-}
+
+def _process_names() -> set[str]:
+    names = process_names()
+    # Variants seen in the wild: `llama_server`, `strata_server`.
+    return names | {name.replace("-", "_") for name in names}
+
 
 _PORT_ARG_RE = re.compile(r"(?:--port|-p)[ =](\d+)")
 
@@ -95,16 +92,24 @@ def _matches_build(exe: str, build_path: str) -> bool:
 
 
 def scan_builds(config: Config) -> list[ScannedBuild]:
+    from .engines import find_binary
+    from .runner import resolve_engine_spec
+
     scanned: list[ScannedBuild] = []
     for build in config.builds:
-        binary = resolve_binary(build.path, build.binary)
+        spec = resolve_engine_spec(build, explicit_ok=True)
+        binary = None
+        if spec is not None:
+            binary = find_binary(spec, build.path, build.binary)
+        elif build.binary:
+            binary = resolve_binary(build.path, build.binary)
         scanned.append(
             ScannedBuild(
                 name=build.name,
                 path=build.path,
-                binary=build.binary,
+                binary=binary.name if binary else build.binary,
                 found=binary is not None,
-                engine=build.tags[0] if build.tags else None,
+                engine=spec.family if spec is not None else None,
             )
         )
     return scanned
@@ -115,9 +120,10 @@ def list_servers(config: Config) -> list[RunningServer]:
     if psutil is None:
         return []
     servers: list[RunningServer] = []
+    names = _process_names()
     for proc in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
         name = _proc_name(proc)
-        if name not in PROCESS_NAMES:
+        if name not in names:
             continue
         try:
             info = proc.info

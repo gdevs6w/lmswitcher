@@ -121,6 +121,37 @@ flash-attn = true
 профили (`flags`, `extra_args`, `port`, `env`), `model_dirs`. Кэш возможностей движков —
 в `~/.cache/switcher/engines.json` (по mtime/size бинарника), его можно снести в любой момент.
 
+## Где описание движков
+
+Движки — **данные**, один файл: `switcher/data/engines.toml`. В нём для каждого:
+имена бинарников, набор флагов по умолчанию, флаги-маркеры идентичности,
+признаки пути, нужен ли `--port`/`--host` (или флаг сервера `--serve`),
+откуда брать версию, health-path, имена процессов и пресеты.
+
+Добавить движок = дописать блок в TOML, Python трогать не нужно:
+
+```toml
+[[engine]]
+family     = "myengine"
+label      = "myengine"
+binaries   = ["my-engine"]          # без .exe, ищется и `my-engine.exe`
+seed       = "llama"                # какой набор флагов взять за основу
+markers    = ["ctx-size", "gpu-layers"]   # по ним проверяем, что это он
+path_markers = ["myengine"]         # по подстроке в пути
+needs_host_port = true
+server_flag = ""                    # "" = сервер по умолчанию
+version_files = ["--version", "BUILD.json"]
+health_path = "/health"
+process_names = ["my-engine"]
+```
+
+Свой файл `%APPDATA%\switcher\engines.toml` (или `~/.config/switcher/engines.toml`)
+накладывается сверху: тот же `family` — заменяет, новый — добавляет.
+После правки перезапусти TUI (или сбрось кэш `~/.cache/switcher/engines.json`).
+
+В Python остаётся только то, что не данные: парсер `--help`, слияние с сидом
+и рендер argv (`flags.py`, `spec.py`, `engines.py`).
+
 ## Движки
 
 Движки отличаются не только флагами, но и CLI. Поддержаны:

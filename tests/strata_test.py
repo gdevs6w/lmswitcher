@@ -11,12 +11,12 @@ os.environ["SWITCHER_CACHE_DIR"] = str(tmp_root / "cache")
 from switcher.config import Build, Profile  # noqa: E402
 from switcher.discovery import discover_with  # noqa: E402
 from switcher.engines import (  # noqa: E402
-    StrataAdapter,
-    adapter_for,
+    detect_engine,
+    engine_spec,
     load_engine,
-    version_from_build_json,
+    load_seed,
 )
-from switcher.flags import STRATA_SPECS, parse_help  # noqa: E402
+from switcher.flags import parse_help  # noqa: E402
 from switcher.runner import ServerProcess, plan  # noqa: E402
 from switcher.spec import build_argv, check, errors  # noqa: E402
 
@@ -49,10 +49,11 @@ def test_parse_strata_help() -> None:
 
 
 def test_strata_seed_has_no_llama_flags() -> None:
+    seed = load_seed("strata")
     for bad in ("ctx-size", "gpu-layers", "flash-attn", "host", "port"):
-        assert bad not in STRATA_SPECS, bad
+        assert bad not in seed, bad
     for good in ("model", "serve", "max-context", "kv", "batch"):
-        assert good in STRATA_SPECS, good
+        assert good in seed, good
     print("strata seed ok")
 
 
@@ -70,25 +71,34 @@ def make_strata_dir(tmp: Path) -> Path:
 
 def test_discover_strata(tmp: Path) -> None:
     d = make_strata_dir(tmp)
-    found = discover_with(str(d), StrataAdapter.binary_names)
+    found = discover_with(str(d), engine_spec("strata").binaries)
     assert found is not None, "strata binary not discovered"
     assert found[1] == "strata-poly.exe", found
     print("discover strata ok:", found)
 
 
+def test_detect_engine_from_path(tmp: Path) -> None:
+    d = make_strata_dir(tmp)
+    spec = detect_engine(str(d))
+    assert spec is not None and spec.family == "strata", spec
+    print("detect engine ok:", spec.family)
+
+
 def test_build_json_version(tmp: Path) -> None:
     d = make_strata_dir(tmp)
-    assert version_from_build_json(d) == "0.1.66"
+    engine = load_engine(engine_spec("strata"), str(d), "strata-poly.exe")
+    assert engine is not None
+    assert engine.version == "0.1.66", engine.version
     print("build.json version ok")
 
 
 def test_strata_engine_specs(tmp: Path) -> None:
     d = make_strata_dir(tmp)
-    # no runnable binary -> load_engine must still work from the adapter seed
-    engine = load_engine(StrataAdapter(), str(d), "strata-poly.exe", "strata")
+    engine = load_engine(engine_spec("strata"), str(d), "strata-poly.exe")
     assert engine is not None
     assert engine.family == "strata"
     assert engine.needs_host_port is False
+    assert engine.server_flag == "serve"
     assert engine.supports("max-context")
     assert not engine.supports("ctx-size")
     print("strata engine ok:", engine.source, engine.version)
@@ -133,22 +143,21 @@ def test_llama_flag_rejected_for_strata(tmp: Path) -> None:
     raise AssertionError("strata should reject llama.cpp-only flags")
 
 
-def test_adapter_selection() -> None:
-    assert adapter_for(["strata"], "strata-poly", "auto").family == "strata"
-    assert adapter_for([], "strata-poly.exe", "auto").family == "strata"
-    assert adapter_for(["llama.cpp"], "llama-server", "auto").family == "llama.cpp"
-    # explicit wins
-    assert adapter_for([], "whatever", "strata").family == "strata"
-    print("adapter selection ok")
+def test_engine_selection() -> None:
+    assert detect_engine("C:/x/strata-poly-win").family == "strata"
+    assert detect_engine("C:/x/llama.cpp/build").family == "llama.cpp"
+    assert detect_engine("C:/x/whatever") is None
+    print("engine selection ok")
 
 
 if __name__ == "__main__":
     test_parse_strata_help()
     test_strata_seed_has_no_llama_flags()
-    test_adapter_selection()
+    test_engine_selection()
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         test_discover_strata(tmp / "a")
+        test_detect_engine_from_path(tmp / "a2")
         test_build_json_version(tmp / "b")
         test_strata_engine_specs(tmp / "c")
         test_strata_command_has_serve_not_port(tmp / "d")

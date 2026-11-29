@@ -11,14 +11,43 @@ import urllib.request
 from pathlib import Path
 
 from .config import Build, Profile
-from .engines import Engine, adapter_for, load_engine_cached, workdir_for
+from .engines import (
+    AUTO_ENGINE,
+    Engine,
+    all_engines,
+    detect_engine,
+    engine_spec,
+    find_binary,
+    load_engine_cached,
+    workdir_for,
+)
 from .spec import LaunchSpec, build_argv, check, errors, resolve
 
 
+def resolve_engine_spec(build: Build, explicit_ok: bool = False):
+    """Pinned engine family, else the install path, else whichever finds a binary."""
+    family = getattr(build, "engine", AUTO_ENGINE)
+    if family and family != AUTO_ENGINE:
+        spec = engine_spec(family)
+        if spec is not None:
+            return spec
+    spec = detect_engine(build.path, build.binary)
+    if spec is not None:
+        return spec
+    if not explicit_ok:
+        return None
+    for candidate in all_engines():
+        if find_binary(candidate, build.path, build.binary) is not None:
+            return candidate
+    return None
+
+
 def engine_for(build: Build) -> Engine | None:
-    engine = getattr(build, "engine", "auto")
-    adapter = adapter_for(build.tags, build.binary, engine)
-    return load_engine_cached(adapter, build.path, build.binary, engine)
+    spec = resolve_engine_spec(build)
+    if spec is None:
+        return None
+    explicit = getattr(build, "engine", AUTO_ENGINE) not in (AUTO_ENGINE, "", None)
+    return load_engine_cached(spec, build.path, build.binary, explicit)
 
 
 def _profile_flag_dict(profile: Profile) -> dict[str, object]:
@@ -93,26 +122,19 @@ def plan(build: Build, profile: Profile) -> tuple[Engine | None, LaunchSpec]:
         extra_args=profile.extra_args,
         engine=engine,
     )
-    # Only inject host/port for engines that actually accept them. Strata
-    # toggles server mode with --serve and has no --port/--host at all.
-    if _looks_like_server(engine, flags):
-        if engine is not None and not engine.needs_host_port:
-            if engine.supports("serve") and not any(name == "serve" for name in spec.flags):
-                spec.flags["serve"] = True
-        else:
+    if engine is not None:
+        if engine.needs_host_port:
             if "port" not in spec.flags and profile.port:
                 spec.flags["port"] = profile.port
             if "host" not in spec.flags:
                 spec.flags["host"] = "127.0.0.1"
+        elif (
+            engine.server_flag
+            and engine.supports(engine.server_flag)
+            and engine.server_flag not in spec.flags
+        ):
+            spec.flags[engine.server_flag] = True
     return engine, spec
-
-
-def _looks_like_server(engine: Engine | None, flags: dict[str, object]) -> bool:
-    if engine is None:
-        return False
-    if engine.family in ("llama.cpp", "strata"):
-        return True
-    return "port" in engine.specs or "host" in engine.specs
 
 
 class ServerProcess:
@@ -232,8 +254,7 @@ class ServerProcess:
 
     def engine_health_path(self) -> str:
         if self.engine is not None:
-            adapter = adapter_for([self.engine.family], self.build.binary)
-            return adapter.health_path
+            return self.engine.health_path
         return "/health"
 
     async def health_async(self) -> bool:

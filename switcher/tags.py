@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .discovery import resolve_binary
+from .engines import default_binary, detect_engine
 
 BACKEND_LIBS = {
     "cuda": "cuda",
@@ -91,12 +92,12 @@ def _os_tag(binary: Path) -> str | None:
 
 def _engine_tag(binary: Path, root: Path) -> str | None:
     start = root if root.is_dir() else root.parent
-    names = [p.name.lower() for p in [start, *start.parents[:2]] if p.name]
-    haystack = " ".join(names)
-    if "strata" in haystack:
-        return "strata"
-    if "llama" in haystack:
-        return "llama.cpp"
+    # Only trust the binary *name* when the file is really there; otherwise an
+    # empty folder would be tagged after a binary we merely guessed at.
+    name = binary.name if binary.is_file() else None
+    spec = detect_engine(str(start), name)
+    if spec is not None:
+        return spec.label
     return None
 
 
@@ -219,13 +220,17 @@ def _fork_tag(root: Path | None) -> str | None:
     return None
 
 
-def detect_info(
-    path: str | Path, binary: str = "llama-server", allow_run: bool = True
-) -> BuildInfo:
+def detect_info(path: str | Path, binary: str | None = None, allow_run: bool = True) -> BuildInfo:
     root = Path(path).expanduser()
     if root.is_dir():
-        resolved = resolve_binary(str(root), binary) or resolve_binary(str(root), "llama-server")
-        binary_path = resolved or (root / binary)
+        names = [binary] if binary else []
+        names.append(default_binary())
+        resolved = None
+        for name in names:
+            resolved = resolve_binary(str(root), name)
+            if resolved is not None:
+                break
+        binary_path = resolved or (root / (binary or default_binary()))
     else:
         binary_path = root
     binary_dir = binary_path.parent
@@ -251,7 +256,5 @@ def detect_info(
     return info
 
 
-def detect_tags(
-    path: str | Path, binary: str = "llama-server", allow_run: bool = True
-) -> list[str]:
+def detect_tags(path: str | Path, binary: str | None = None, allow_run: bool = True) -> list[str]:
     return detect_info(path, binary, allow_run).tags()

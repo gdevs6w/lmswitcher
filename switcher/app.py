@@ -28,7 +28,7 @@ from textual.widgets import (
 from .config import Build, Config, Profile, config_path, load_config, save_config
 from .discovery import discover, discover_with
 from .drop import existing_paths, is_model_file, parse_dropped_paths
-from .engines import AUTO_ENGINE, ENGINE_CHOICES, adapter_by_family
+from .engines import AUTO_ENGINE, detect_engine, engine_choices, engine_spec
 from .models import ModelFile, scan_all
 from .models_screen import ModelsScreen
 from .processes_screen import ProcessesScreen
@@ -91,7 +91,7 @@ class BuildForm(ModalScreen[Build | None]):
             )
             yield Static("", id="path-preview", classes="dialog-hint")
             yield Label("engine", classes="dialog-label")
-            yield Select(list(ENGINE_CHOICES), prompt="engine", value=AUTO_ENGINE, id="engine")
+            yield Select(list(engine_choices()), prompt="engine", value=AUTO_ENGINE, id="engine")
             yield Input(placeholder="Name (optional)", id="name")
             with Horizontal(classes="dialog-buttons"):
                 yield Button("Add", variant="primary", id="ok")
@@ -124,10 +124,10 @@ class BuildForm(ModalScreen[Build | None]):
         self._run_preview(raw)
 
     def _discover_for(self, raw_path: str, engine: str) -> tuple[str, str] | None:
-        adapter = adapter_by_family(engine) if engine != AUTO_ENGINE else None
-        if adapter is None:
+        spec = engine_spec(engine) if engine != AUTO_ENGINE else detect_engine(raw_path)
+        if spec is None:
             return discover(raw_path)
-        return discover_with(raw_path, adapter.binary_names)
+        return discover_with(raw_path, spec.binaries)
 
     @work(exclusive=True, group="preview")
     async def _run_preview(self, raw: str) -> None:

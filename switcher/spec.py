@@ -14,28 +14,6 @@ from typing import Any
 from .engines import Engine
 from .flags import FlagSpec, normalize
 
-PRESETS: dict[str, dict[str, Any]] = {
-    "fast": {
-        "flash-attn": True,
-        "batch-size": 4096,
-        "ubatch-size": 1024,
-    },
-    "quality": {
-        "flash-attn": True,
-        "batch-size": 512,
-        "ubatch-size": 128,
-    },
-    "cpu": {
-        "flash-attn": False,
-        "gpu-layers": 0,
-    },
-    "long-context": {
-        "flash-attn": True,
-        "cache-type-k": "q8_0",
-        "cache-type-v": "q8_0",
-    },
-}
-
 
 @dataclass
 class Problem:
@@ -75,7 +53,12 @@ def resolve(
     extra_args: list[str] | None = None,
     engine: Engine | None = None,
 ) -> LaunchSpec:
-    """Merge layers low -> high priority. `None` removes an inherited flag."""
+    """Merge layers low -> high priority. `None` removes an inherited flag.
+
+    Presets come from the engine description (data), not from code, because
+    which flags a preset makes sense for is engine-specific.
+    """
+    from .engines import find_preset, load_presets
 
     def key(name: str) -> str:
         if engine is not None:
@@ -84,10 +67,19 @@ def resolve(
                 return canonical
         return normalize(name)
 
+    preset_layer = None
+    if preset:
+        if engine is not None:
+            preset_layer = load_presets(engine.family).get(preset)
+        if preset_layer is None:
+            # No engine (or the engine has no such preset): use the preset by
+            # name from whichever engine defines it.
+            preset_layer = find_preset(preset)
+
     flags: dict[str, Any] = {}
     layers = [
         engine_defaults,
-        PRESETS.get(preset) if preset else None,
+        preset_layer,
         model_defaults,
         profile_flags,
         cli_flags,

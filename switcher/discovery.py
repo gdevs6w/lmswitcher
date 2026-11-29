@@ -3,8 +3,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-BINARY_NAMES = ("llama-server", "llama-server.exe")
-
 SEARCH_SUBDIRS = ("", "build/bin", "build/Release", "bin", "build")
 
 MAX_SCAN_ENTRIES = 20_000
@@ -16,8 +14,10 @@ def _names(binary: str) -> tuple[str, ...]:
     return (binary, f"{binary}.exe")
 
 
-def resolve_binary(path: str, binary: str = "llama-server") -> Path | None:
+def resolve_binary(path: str, binary: str) -> Path | None:
     root = Path(path).expanduser()
+    if not binary:
+        return root if root.is_file() else None
     if root.is_file():
         return root
     if not root.is_dir():
@@ -54,7 +54,9 @@ def _scan(root: Path, names: tuple[str, ...]) -> Path | None:
 
 
 def discover(path: str) -> tuple[str, str] | None:
-    return discover_with(path, ("llama-server",))
+    from .engines import default_binary
+
+    return discover_with(path, (default_binary(),))
 
 
 def discover_with(path: str, binary_names: tuple[str, ...]) -> tuple[str, str] | None:

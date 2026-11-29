@@ -1,0 +1,407 @@
+# Engine descriptions. Everything here is data: adding a new engine means adding
+# a block, not touching Python. A user file at
+#   %APPDATA%/switcher/engines.toml   (or ~/.config/switcher/engines.toml)
+# is merged on top: same `family` overrides, new `family` extends the list.
+#
+# Per engine:
+#   family          stable id used in config.toml and profiles
+#   label           what the UI shows
+#   binaries        file names to look for, in priority order (no extension needed)
+#   seed            name of a [seeds.*] table: fallback flags + rendering metadata
+#   markers         flags whose presence in --help proves this is the engine
+#   path_markers    substrings in the install path that identify the engine
+#   needs_host_port true  -> inject --port/--host
+#                   false -> inject `server_flag` instead (no port concept)
+#   server_flag     flag that turns on server mode ("" = server is the default)
+#   version_files   where to read the version: files in the build dir, or "--version"
+#   health_path     HTTP path for the ready check
+#   process_names   process names (without extension) for the process scanner
+
+# --------------------------------------------------------------------------- #
+# llama.cpp
+# --------------------------------------------------------------------------- #
+
+[seeds.llama.model]
+aliases = ["-m"]
+type = "path"
+
+[seeds.llama.ctx-size]
+aliases = ["-c"]
+type = "int"
+default = 4096
+
+[seeds.llama.predict]
+aliases = ["-n", "--n-predict"]
+type = "int"
+default = -1
+
+[seeds.llama.gpu-layers]
+aliases = ["-ngl", "--n-gpu-layers"]
+type = "int"
+default = 0
+
+[seeds.llama.batch-size]
+aliases = ["-b"]
+type = "int"
+default = 2048
+
+[seeds.llama.ubatch-size]
+aliases = ["-ub"]
+type = "int"
+default = 512
+
+[seeds.llama.threads]
+aliases = ["-t"]
+type = "int"
+
+[seeds.llama.threads-batch]
+aliases = ["-tb"]
+type = "int"
+
+[seeds.llama.parallel]
+aliases = ["-np"]
+type = "int"
+default = 1
+
+[seeds.llama.flash-attn]
+bool = true
+optional_value = true
+
+[seeds.llama.jinja]
+bool = true
+
+[seeds.llama.cont-batching]
+aliases = ["-cb"]
+bool = true
+
+[seeds.llama.embedding]
+bool = true
+
+[seeds.llama.no-mmap]
+bool = true
+
+[seeds.llama.mlock]
+bool = true
+
+[seeds.llama.no-warmup]
+bool = true
+
+[seeds.llama.metrics]
+bool = true
+
+[seeds.llama.slots]
+bool = true
+
+[seeds.llama.alias]
+aliases = ["-a"]
+type = "str"
+
+[seeds.llama.host]
+type = "str"
+default = "127.0.0.1"
+
+[seeds.llama.port]
+aliases = ["-p"]
+type = "int"
+default = 8080
+
+[seeds.llama.api-key]
+type = "str"
+
+[seeds.llama.chat-template]
+type = "str"
+
+[seeds.llama.reasoning-format]
+type = "str"
+
+[seeds.llama.cache-type-k]
+aliases = ["-ctk"]
+type = "str"
+
+[seeds.llama.cache-type-v]
+aliases = ["-ctv"]
+type = "str"
+
+[seeds.llama.rope-freq-base]
+type = "float"
+
+[seeds.llama.rope-freq-scale]
+type = "float"
+
+[seeds.llama.split-mode]
+aliases = ["-sm"]
+type = "str"
+
+[seeds.llama.main-gpu]
+aliases = ["-mg"]
+type = "int"
+
+[seeds.llama.tensor-split]
+aliases = ["-ts"]
+type = "str"
+
+[seeds.llama.draft-model]
+aliases = ["-md"]
+type = "path"
+
+[seeds.llama.draft-max]
+aliases = ["-cd", "--draft"]
+type = "int"
+
+[seeds.llama.temp]
+type = "float"
+
+[seeds.llama.top-k]
+type = "int"
+
+[seeds.llama.top-p]
+type = "float"
+
+[seeds.llama.min-p]
+type = "float"
+
+[seeds.llama.repeat-penalty]
+type = "float"
+
+[[engine]]
+family = "llama.cpp"
+label = "llama.cpp"
+binaries = ["llama-server", "server"]
+seed = "llama"
+markers = ["ctx-size", "gpu-layers", "n-gpu-layers", "flash-attn"]
+path_markers = ["llama"]
+needs_host_port = true
+server_flag = ""
+version_files = ["build-info.cpp", "CMakeCache.txt", "--version"]
+health_path = "/health"
+process_names = ["llama-server", "server", "llama-cli"]
+
+# Named bundles a profile can opt into; profile flags override them.
+[presets.llama.fast]
+flash-attn = true
+batch-size = 4096
+ubatch-size = 1024
+
+[presets.llama.quality]
+flash-attn = true
+batch-size = 512
+ubatch-size = 128
+
+[presets.llama.cpu]
+flash-attn = false
+gpu-layers = 0
+
+[presets.llama.long-context]
+flash-attn = true
+cache-type-k = "q8_0"
+cache-type-v = "q8_0"
+
+# --------------------------------------------------------------------------- #
+# strata -- a different CLI, not just different flags
+# --------------------------------------------------------------------------- #
+
+[seeds.strata.model]
+type = "path"
+
+[seeds.strata.serve]
+bool = true
+
+[seeds.strata.tokens]
+type = "str"
+
+[seeds.strata.max-new]
+type = "int"
+
+[seeds.strata.max-context]
+type = "int"
+default = 8192
+
+[seeds.strata.threads]
+type = "int"
+
+[seeds.strata.vram-reserve-mib]
+type = "int"
+
+[seeds.strata.vram-pool]
+bool = true
+
+[seeds.strata.layer-split]
+type = "str"
+
+[seeds.strata.expert-gpu]
+type = "int"
+
+[seeds.strata.expert-gpu-reserve-mib]
+type = "int"
+
+[seeds.strata.expert-profile]
+type = "path"
+
+[seeds.strata.no-gpu-experts]
+bool = true
+
+[seeds.strata.any-node]
+bool = true
+
+[seeds.strata.window]
+type = "int"
+
+[seeds.strata.lookup]
+type = "int"
+
+[seeds.strata.no-draft]
+bool = true
+
+[seeds.strata.draft-model]
+type = "path"
+
+[seeds.strata.draft-vocab]
+type = "int"
+
+[seeds.strata.no-graphs]
+bool = true
+
+[seeds.strata.kv-whole]
+bool = true
+
+[seeds.strata.kv-resident]
+type = "int"
+
+[seeds.strata.kv]
+type = "str"
+
+[seeds.strata.expert-swaps]
+type = "int"
+
+[seeds.strata.ram-experts-mib]
+type = "int"
+
+[seeds.strata.lock-experts]
+bool = true
+
+[seeds.strata.prompt-batch]
+type = "int"
+
+[seeds.strata.stage-mib]
+type = "int"
+
+[seeds.strata.stage-ahead]
+type = "int"
+
+[seeds.strata.stage-read-mib]
+type = "int"
+
+[seeds.strata.cpu-share]
+type = "float"
+
+[seeds.strata.prompt-cache]
+type = "int"
+
+[seeds.strata.prompt-cache-every]
+type = "int"
+
+[seeds.strata.conversation-cache-mib]
+type = "int"
+
+[seeds.strata.conversation-cache-slots]
+type = "int"
+
+[seeds.strata.conversation-cache-min-tokens]
+type = "int"
+
+[seeds.strata.conversation-cache-min-free-mib]
+type = "int"
+
+[seeds.strata.pinned-session]
+type = "path"
+
+[seeds.strata.pin-dir]
+type = "path"
+
+[seeds.strata.pin-cache-mib]
+type = "int"
+
+[seeds.strata.batch]
+type = "int"
+
+[seeds.strata.slots]
+type = "int"
+
+[seeds.strata.batch-mtp]
+bool = true
+
+[seeds.strata.check-batch]
+type = "int"
+
+[seeds.strata.check-stagger]
+bool = true
+
+[seeds.strata.eos-ids]
+type = "str"
+
+[seeds.strata.temperature]
+type = "float"
+
+[seeds.strata.top-k]
+type = "int"
+
+[seeds.strata.top-p]
+type = "float"
+
+[seeds.strata.min-p]
+type = "float"
+
+[seeds.strata.seed]
+type = "int"
+
+[seeds.strata.images]
+type = "path"
+
+[seeds.strata.image-pad]
+type = "str"
+
+[seeds.strata.dump-layers]
+bool = true
+
+[seeds.strata.top-probs]
+type = "int"
+
+[seeds.strata.follow]
+type = "str"
+
+[seeds.strata.tail-skip]
+type = "int"
+
+[seeds.strata.route-top]
+type = "int"
+
+[seeds.strata.attn-requant]
+type = "str"
+
+[seeds.strata.loop-bf16]
+bool = true
+
+[seeds.strata.loopcd-hidden]
+type = "float"
+
+[seeds.strata.prompt-int8]
+bool = true
+
+[seeds.strata.skip-weight]
+type = "float"
+
+[seeds.strata.cache-bias]
+type = "float"
+
+[[engine]]
+family = "strata"
+label = "strata"
+binaries = ["strata-poly", "strata", "strata-server", "llama-server"]
+seed = "strata"
+markers = ["max-context", "serve", "vram-pool"]
+path_markers = ["strata", "poly"]
+needs_host_port = false
+server_flag = "serve"
+version_files = ["BUILD.json", "--version"]
+health_path = "/health"
+process_names = ["strata-poly", "strata", "strata-server"]

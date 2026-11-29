@@ -31,7 +31,8 @@ class Profile:
 class Build:
     name: str
     path: str
-    binary: str = "llama-server"
+    #: Empty means "let the engine description decide" (data/engines.toml).
+    binary: str = ""
     env: dict[str, str] = field(default_factory=dict)
     profiles: list[Profile] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
@@ -60,7 +61,7 @@ def _build_from_dict(raw: dict) -> Build:
     return Build(
         name=raw["name"],
         path=raw["path"],
-        binary=raw.get("binary", "llama-server"),
+        binary=raw.get("binary", ""),
         env=dict(raw.get("env", {})),
         profiles=[_profile_from_dict(p) for p in raw.get("profile", [])],
         tags=list(raw.get("tags", [])),

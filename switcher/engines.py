@@ -1,10 +1,13 @@
-"""Engine adapters: how a concrete binary differs from its siblings.
+"""Engine descriptions loaded from data, not code.
 
-An adapter answers three questions the rest of the app needs:
+`switcher/data/engines.toml` is the single source of truth: binary names,
+fallback flag seeds, which flags prove an engine's identity, whether it has a
+port concept, how its version is reported, and which processes belong to it.
+A user file (``%APPDATA%/switcher/engines.toml``) is merged on top, so adding
+an engine or fixing a fork needs no Python changes.
 
-* which binary should be launched and how does it spell its flags;
-* which flags does *this* binary actually accept (parsed from `--help`);
-* how do we know it finished booting (health endpoint, log marker).
+What stays in code is what is genuinely logic, not data: parsing ``--help``,
+merging it over a seed, and rendering flags back into argv.
 """
 
 from __future__ import annotations
@@ -13,11 +16,35 @@ import json
 import os
 import re
 import subprocess
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .discovery import resolve_binary
-from .flags import SEED_SPECS, STRATA_SPECS, FlagSpec, merge_specs, parse_help
+from .flags import FlagSpec, merge_specs, normalize, parse_help
+
+DATA_DIR = Path(__file__).parent / "data"
+AUTO_ENGINE = "auto"
+
+
+@dataclass
+class EngineSpec:
+    """One engine description, straight from engines.toml."""
+
+    family: str
+    label: str
+    binaries: tuple[str, ...]
+    seed: str = ""
+    markers: tuple[str, ...] = ()
+    path_markers: tuple[str, ...] = ()
+    needs_host_port: bool = True
+    server_flag: str = ""
+    version_files: tuple[str, ...] = ("--version",)
+    health_path: str = "/health"
+    process_names: tuple[str, ...] = ()
+
+    def seed_specs(self) -> dict[str, FlagSpec]:
+        return load_seed(self.seed)
 
 
 @dataclass
@@ -28,14 +55,15 @@ class Engine:
     version: str | None = None
     source: str = "seed"
     needs_host_port: bool = True
+    server_flag: str = ""
+    health_path: str = "/health"
 
     def spec(self, name: str) -> FlagSpec | None:
         return self.specs.get(name)
 
     def canonical(self, name: str) -> str | None:
         """Resolve a flag name or any alias (`-m`, `--n-gpu-layers`) to canonical."""
-        key = name.strip()
-        bare = key.lstrip("-").lower()
+        bare = name.strip().lstrip("-").lower()
         if bare in self.specs:
             return bare
         for canonical_name, spec in self.specs.items():
@@ -48,131 +76,194 @@ class Engine:
         return self.canonical(name) is not None
 
 
-class EngineAdapter:
-    family = "generic"
-    binary_names: tuple[str, ...] = ("llama-server",)
-    long_options = True
-    health_path = "/health"
-    ready_marker: re.Pattern[str] | None = None
-    seed: dict[str, FlagSpec] = SEED_SPECS
-    #: Whether a profile port/host should be injected as --port/--host.
-    needs_host_port = True
+# --------------------------------------------------------------------------- #
+# loading engines from TOML
+# --------------------------------------------------------------------------- #
 
-    def find_binary(self, path: str, binary: str | None) -> Path | None:
-        for candidate in ([binary] if binary else []) + list(self.binary_names):
-            if not candidate:
-                continue
-            found = resolve_binary(path, candidate)
-            if found is not None:
-                return found
-        return None
-
-    def read_specs(self, binary: Path, workdir: str) -> tuple[dict[str, FlagSpec], str]:
-        text = _run_help(binary, workdir, "--help")
-        parsed = parse_help(text) if text else {}
-        if not looks_like_engines(parsed):
-            return {}, "unknown"
-        return merge_specs(self.seed, parsed), ("help" if parsed else "seed")
+_SEEDS: dict[str, dict[str, FlagSpec]] = {}
+_PRESETS: dict[str, dict[str, dict[str, object]]] = {}
+_ENGINES: list[EngineSpec] = []
 
 
-#: Flags whose presence in `--help` means "this really is an engine server".
-ENGINE_MARKERS = (
-    "ctx-size",
-    "gpu-layers",
-    "n-gpu-layers",
-    "flash-attn",
-    "model",
-    "max-context",
-    "serve",
-    "vram-pool",
-)
+def _user_config_path() -> Path | None:
+    if os.name == "nt":
+        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    path = base / "switcher" / "engines.toml"
+    return path if path.is_file() else None
 
 
-def looks_like_engines(parsed: dict[str, FlagSpec]) -> bool:
-    return sum(1 for name in ENGINE_MARKERS if name in parsed) >= 2
+def _read_toml(path: Path) -> dict:
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"cannot read {path}: {exc}") from exc
 
 
-def looks_like_llama(parsed: dict[str, FlagSpec]) -> bool:
-    """Kept for callers that specifically ask about llama.cpp."""
-    return (
-        sum(
-            1 for name in ("ctx-size", "gpu-layers", "n-gpu-layers", "flash-attn") if name in parsed
-        )
-        >= 1
+def _flag_from_table(name: str, table: dict) -> FlagSpec:
+    return FlagSpec(
+        name=normalize(name),
+        aliases=tuple(table.get("aliases", ())),
+        kind="bool" if table.get("bool") else "value",
+        value_type=table.get("type", "str"),
+        default=table.get("default"),
+        optional_value=bool(table.get("optional_value", False)),
+        help=table.get("help", ""),
     )
 
 
-class LlamaCppAdapter(EngineAdapter):
-    family = "llama.cpp"
-    binary_names = ("llama-server", "server", "llama-server.exe", "server.exe")
-    seed = SEED_SPECS
-
-
-class StrataAdapter(EngineAdapter):
-    family = "strata"
-    #: Releases ship `strata-poly.exe` / `strata-vision.exe`; older platforms
-    #: used plain `strata`. `llama-server` is included for strata forks of it.
-    binary_names = (
-        "strata-poly",
-        "strata-poly.exe",
-        "strata",
-        "strata.exe",
-        "strata-server",
-        "strata-server.exe",
-        "llama-server",
-        "llama-server.exe",
+def _spec_from_table(table: dict) -> EngineSpec:
+    family = table["family"]
+    return EngineSpec(
+        family=family,
+        label=table.get("label", family),
+        binaries=tuple(table.get("binaries", (family,))),
+        seed=table.get("seed", ""),
+        markers=tuple(table.get("markers", ())),
+        path_markers=tuple(table.get("path_markers", ())),
+        needs_host_port=bool(table.get("needs_host_port", True)),
+        server_flag=table.get("server_flag", ""),
+        version_files=tuple(table.get("version_files", ("--version",))),
+        health_path=table.get("health_path", "/health"),
+        process_names=tuple(table.get("process_names", ())),
     )
-    seed = STRATA_SPECS
-    health_path = "/health"
-    needs_host_port = False
-    ready_marker = re.compile(r"listening|serve|http", re.IGNORECASE)
-
-    def read_specs(self, binary: Path, workdir: str) -> tuple[dict[str, FlagSpec], str]:
-        text = _run_help(binary, workdir, "--help")
-        parsed = parse_help(text) if text else {}
-        # Strata prints usage on no-args too, and `--help` returns a non-zero
-        # exit code; parse whatever text we got and fall back to the seed.
-        merged = merge_specs(self.seed, parsed)
-        source = "help" if parsed else "seed"
-        if not parsed and not text and not _looks_like_strata_binary(binary):
-            return {}, "unknown"
-        return merged, source
 
 
-def _looks_like_strata_binary(binary: Path) -> bool:
-    name = binary.name.lower()
-    return name.startswith("strata") or name.startswith("poly")
+def _merge_user(data: dict, user: dict) -> dict:
+    """User overrides: same `family` replaces, new ones extend."""
+    merged = {
+        "engine": list(data.get("engine", [])),
+        "seeds": {name: dict(flags) for name, flags in data.get("seeds", {}).items()},
+    }
+    user_engines = user.get("engine", [])
+    if isinstance(user_engines, dict):
+        user_engines = list(user_engines.values())
+    by_family = {table["family"]: table for table in merged["engine"]}
+    order = [table["family"] for table in merged["engine"]]
+    for table in user_engines:
+        family = table.get("family")
+        if not family:
+            continue
+        if family not in by_family:
+            order.append(family)
+        by_family[family] = table
+    merged["engine"] = [by_family[family] for family in order]
+
+    for seed_name, flags in user.get("seeds", {}).items():
+        merged["seeds"].setdefault(seed_name, {}).update(flags)
+    return merged
 
 
-ADAPTERS: list[EngineAdapter] = [StrataAdapter(), LlamaCppAdapter()]
+def _load_all() -> None:
+    global _SEEDS, _PRESETS, _ENGINES
+    data = _read_toml(DATA_DIR / "engines.toml")
+    user_path = _user_config_path()
+    if user_path is not None:
+        data = _merge_user(data, _read_toml(user_path))
 
-#: Families offered in the "Add build" picker. `auto` lets detection decide.
-AUTO_ENGINE = "auto"
-ENGINE_CHOICES: tuple[tuple[str, str], ...] = (
-    ("auto (detect)", AUTO_ENGINE),
-    ("llama.cpp", "llama.cpp"),
-    ("strata", "strata"),
-)
+    _SEEDS = {
+        seed_name: {normalize(flag): _flag_from_table(flag, table) for flag, table in flags.items()}
+        for seed_name, flags in data.get("seeds", {}).items()
+    }
+    _PRESETS = {
+        family: {name: dict(values) for name, values in presets.items()}
+        for family, presets in data.get("presets", {}).items()
+    }
+    _ENGINES = [_spec_from_table(table) for table in data.get("engine", [])]
 
 
-def adapter_by_family(family: str | None) -> EngineAdapter | None:
-    for adapter in ADAPTERS:
-        if adapter.family == family:
-            return adapter
+def reload_engines() -> None:
+    """Drop cached data so a changed engines.toml is picked up."""
+    global _SEEDS, _PRESETS, _ENGINES
+    _SEEDS, _PRESETS, _ENGINES = {}, {}, []
+    all_engines()
+
+
+def load_presets(family: str) -> dict[str, dict[str, object]]:
+    """Presets for an engine family, falling back to its seed name."""
+    if not _SEEDS:
+        _load_all()
+    if family in _PRESETS:
+        return dict(_PRESETS[family])
+    spec = engine_spec(family) if family else None
+    if spec is not None and spec.seed in _PRESETS:
+        return dict(_PRESETS[spec.seed])
+    return {}
+
+
+def find_preset(name: str) -> dict[str, object] | None:
+    """A preset by name from any engine (first match)."""
+    if not _SEEDS:
+        _load_all()
+    for presets in _PRESETS.values():
+        if name in presets:
+            return dict(presets[name])
     return None
 
 
-def adapter_for(
-    tags: list[str], binary: str | None = None, engine: str = AUTO_ENGINE
-) -> EngineAdapter:
-    if engine and engine != AUTO_ENGINE:
-        explicit = adapter_by_family(engine)
-        if explicit is not None:
-            return explicit
-    blob = " ".join(tags + ([binary] if binary else [])).lower()
-    if "strata" in blob:
-        return ADAPTERS[0]
-    return ADAPTERS[1]
+def all_engines() -> list[EngineSpec]:
+    if not _ENGINES:
+        _load_all()
+    return _ENGINES
+
+
+def load_seed(name: str) -> dict[str, FlagSpec]:
+    if not _SEEDS:
+        _load_all()
+    return dict(_SEEDS.get(name, {}))
+
+
+def engine_spec(family: str) -> EngineSpec | None:
+    for spec in all_engines():
+        if spec.family == family:
+            return spec
+    return None
+
+
+def detect_engine(path: str, binary: str | None = None) -> EngineSpec | None:
+    """Best engine guess: the install path wins over the binary name.
+
+    Two passes matter because a strata build may ship a binary literally called
+    `llama-server`; the folder name is the stronger signal and must be checked
+    before any binary-name match.
+    """
+    haystack = path.lower()
+    for spec in all_engines():
+        if any(marker in haystack for marker in spec.path_markers):
+            return spec
+    if binary:
+        name = Path(binary).name.lower()
+        for spec in all_engines():
+            if any(name.startswith(b.lower()) for b in spec.binaries):
+                return spec
+    return None
+
+
+def engine_choices() -> tuple[tuple[str, str], ...]:
+    choices: list[tuple[str, str]] = [("auto (detect)", AUTO_ENGINE)]
+    for spec in all_engines():
+        choices.append((spec.label, spec.family))
+    return tuple(choices)
+
+
+def process_names() -> set[str]:
+    names: set[str] = set()
+    for spec in all_engines():
+        names.update(spec.process_names)
+    return names
+
+
+def default_binary() -> str:
+    for spec in all_engines():
+        if spec.binaries:
+            return spec.binaries[0]
+    return "llama-server"
+
+
+# --------------------------------------------------------------------------- #
+# probing a concrete binary
+# --------------------------------------------------------------------------- #
 
 
 def workdir_for(path: str) -> str:
@@ -180,7 +271,7 @@ def workdir_for(path: str) -> str:
     return str(root.parent if root.is_file() else root)
 
 
-def _run_help(binary: Path, workdir: str, flag: str) -> str:
+def _run(binary: Path, workdir: str, flag: str) -> str:
     try:
         result = subprocess.run(
             [str(binary), flag],
@@ -204,52 +295,93 @@ def detect_version(text: str) -> str | None:
     return match.group(1) if match else None
 
 
-def version_from_build_json(directory: Path) -> str | None:
-    """Strata releases describe themselves in BUILD.json, not in --version."""
-    path = directory / "BUILD.json"
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    version = data.get("version")
-    return str(version) if version else None
+def _version_from_files(found: Path, spec: EngineSpec) -> str | None:
+    directory = found.parent
+    for name in spec.version_files:
+        if name == "--version":
+            version = detect_version(_run(found, str(directory), "--version"))
+            if version:
+                return version
+            continue
+        path = directory / name
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if name.lower().endswith(".json"):
+            try:
+                data = json.loads(text)
+            except ValueError:
+                continue
+            version = data.get("version")
+            if version:
+                return str(version)
+            continue
+        match = re.search(r"LLAMA_BUILD_NUMBER\s*=\s*(\d+)|LLAMA_BUILD_NUMBER:INTERNAL=(\d+)", text)
+        if match:
+            return match.group(1) or match.group(2)
+    return None
+
+
+def find_binary(spec: EngineSpec, path: str, binary: str | None) -> Path | None:
+    candidates = ([binary] if binary else []) + list(spec.binaries)
+    for candidate in candidates:
+        found = resolve_binary(path, candidate)
+        if found is not None:
+            return found
+    return None
+
+
+def _looks_like(spec: EngineSpec, found: Path, path: str) -> bool:
+    """Is this binary plausibly the described engine?"""
+    name = found.name.lower()
+    for binary in spec.binaries:
+        if name == binary.lower() or name == f"{binary.lower()}.exe":
+            return True
+    haystack = f"{path} {name}".lower()
+    return any(marker in haystack for marker in spec.path_markers)
 
 
 def load_engine(
-    adapter: EngineAdapter, path: str, binary: str | None, family: str | None = None
+    spec: EngineSpec, path: str, binary: str | None, explicit: bool = False
 ) -> Engine | None:
-    if family == AUTO_ENGINE:
-        family = None
-    found = adapter.find_binary(path, binary)
+    found = find_binary(spec, path, binary)
     if found is None:
         return None
     workdir = workdir_for(path)
-    specs, source = adapter.read_specs(found, workdir)
-    if not specs:
-        # An explicitly chosen family must still be launchable; fall back to the
-        # adapter's seed so validation uses its flag set.
-        if family in ("llama.cpp", "strata"):
-            specs, source = adapter.seed, "seed-forced"
-        else:
-            return None
-    version = detect_version(_run_help(found, workdir, "--version"))
-    if version is None:
-        version = version_from_build_json(Path(workdir))
+    text = _run(found, workdir, "--help")
+    parsed = parse_help(text) if text else {}
+    seed = spec.seed_specs()
+    recognized = explicit or _looks_like(spec, found, path)
+
+    if parsed and any(marker in parsed for marker in spec.markers):
+        specs, source = merge_specs(seed, parsed), "help"
+    elif recognized and seed:
+        # Recognizable engine whose help layout we don't understand: trust the seed.
+        specs, source = (merge_specs(seed, parsed), "help") if parsed else (seed, "seed")
+    else:
+        # Unknown binary: do not pretend it is this engine.
+        return None
+
     return Engine(
-        family=family or adapter.family,
+        family=spec.family,
         binary=found,
         specs=specs,
-        version=version,
+        version=_version_from_files(found, spec),
         source=source,
-        needs_host_port=adapter.needs_host_port,
+        needs_host_port=spec.needs_host_port,
+        server_flag=spec.server_flag,
+        health_path=spec.health_path,
     )
 
 
-#: Bump when the meaning of a cache entry changes (e.g. engine validation rules),
-#: so entries written by older versions are ignored instead of trusted.
-CACHE_VERSION = 3
+# --------------------------------------------------------------------------- #
+# on-disk cache (probing --help is not free)
+# --------------------------------------------------------------------------- #
+
+CACHE_VERSION = 4
 
 
 def cache_path() -> Path:
@@ -289,45 +421,51 @@ def _cache_key(binary: Path) -> str:
         return str(binary)
 
 
+def _spec_to_table(spec: FlagSpec) -> dict:
+    return {
+        "name": spec.name,
+        "aliases": list(spec.aliases),
+        "kind": spec.kind,
+        "value_type": spec.value_type,
+        "default": spec.default,
+        "optional_value": spec.optional_value,
+        "help": spec.help,
+    }
+
+
 def load_engine_cached(
-    adapter: EngineAdapter, path: str, binary: str | None, family: str | None = None
+    spec: EngineSpec, path: str, binary: str | None, explicit: bool = False
 ) -> Engine | None:
-    if family == AUTO_ENGINE:
-        family = None
-    found = adapter.find_binary(path, binary)
+    found = find_binary(spec, path, binary)
     if found is None:
         return None
-    key = _cache_key(found) + f"|{family or adapter.family}"
+    key = _cache_key(found) + f"|{spec.family}|{int(explicit)}"
     cache = _cache_load()
     entry = cache.get(key)
     if entry:
-        specs = {name: FlagSpec(**spec) for name, spec in entry["specs"].items()}
         return Engine(
-            family=family or adapter.family,
+            family=spec.family,
             binary=found,
-            specs=specs,
+            specs={name: FlagSpec(**table) for name, table in entry["specs"].items()},
             version=entry.get("version"),
             source=entry.get("source", "cache"),
-            needs_host_port=entry.get("needs_host_port", adapter.needs_host_port),
+            needs_host_port=spec.needs_host_port,
+            server_flag=spec.server_flag,
+            health_path=spec.health_path,
         )
-    engine = load_engine(adapter, path, binary, family)
+    engine = load_engine(spec, path, binary, explicit)
     if engine is not None:
         cache[key] = {
-            "specs": {
-                name: {
-                    "name": spec.name,
-                    "aliases": list(spec.aliases),
-                    "kind": spec.kind,
-                    "value_type": spec.value_type,
-                    "default": spec.default,
-                    "optional_value": spec.optional_value,
-                    "help": spec.help,
-                }
-                for name, spec in engine.specs.items()
-            },
+            "specs": {name: _spec_to_table(s) for name, s in engine.specs.items()},
             "version": engine.version,
             "source": engine.source,
-            "needs_host_port": engine.needs_host_port,
         }
         _cache_save(cache)
     return engine
+
+
+def load_engine_for_family(family: str, path: str, binary: str | None) -> Engine | None:
+    spec = engine_spec(family)
+    if spec is None:
+        return None
+    return load_engine_cached(spec, path, binary)
