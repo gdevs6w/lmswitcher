@@ -42,6 +42,7 @@ class RunningServer:
     listening: bool = False
     status: str = "running"
     cmdline: list[str] = field(default_factory=list)
+    log_path: str | None = None
 
 
 @dataclass
@@ -149,10 +150,84 @@ def list_servers(config: Config) -> list[RunningServer]:
                 listening=listening,
                 status=status,
                 cmdline=cmdline,
+                log_path=log_path_for(cmdline),
             )
         )
     servers.sort(key=lambda s: (s.build_name or "~", s.pid))
     return servers
+
+
+def _arg_after(cmdline: list[str], flag: str) -> str | None:
+    """Value of `--flag value` or `--flag=value` in a command line."""
+    for index, token in enumerate(cmdline):
+        if token == flag and index + 1 < len(cmdline):
+            return cmdline[index + 1]
+        if token.startswith(flag + "="):
+            return token.split("=", 1)[1]
+    return None
+
+
+def log_path_for(cmdline: list[str]) -> str | None:
+    """Where this process writes its log, when it writes one.
+
+    A wrapper (strata) records the path in its run config; llama.cpp only
+    writes to stdout unless `--log-file` is given.
+    """
+    for flag in ("--log", "--log-file"):
+        direct = _arg_after(cmdline, flag)
+        if direct:
+            candidate = Path(direct)
+            if candidate.is_file():
+                return str(candidate)
+    for flag in ("--config", "-config"):
+        config = _arg_after(cmdline, flag)
+        if not config:
+            continue
+        from .engines import read_run_config
+
+        log = read_run_config(Path(config)).get("log")
+        if isinstance(log, str) and Path(log).is_file():
+            return log
+    return None
+
+
+def read_tail(path: str, lines: int = 200) -> tuple[list[str], int]:
+    """The last `lines` lines of a file and the offset just after them."""
+    try:
+        size = Path(path).stat().st_size
+        with open(path, "rb") as handle:
+            start = max(0, size - 64_000)
+            handle.seek(start)
+            data = handle.read()
+        text = data.decode("utf-8", "replace")
+        rows = text.splitlines()
+        if start > 0 and rows:
+            rows = rows[1:]
+        return rows[-lines:], size
+    except OSError:
+        return [], 0
+
+
+def read_since(path: str, offset: int) -> tuple[list[str], int]:
+    """New lines written after `offset` (the incomplete last one is held back)."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(offset)
+            data = handle.read()
+    except OSError:
+        return [], offset
+    if not data:
+        return [], offset
+    end = offset + len(data)
+    text = data.decode("utf-8", "replace")
+    if text and not text.endswith("\n"):
+        # Keep the partial line for the next poll.
+        cut = text.rfind("\n")
+        if cut == -1:
+            return [], offset
+        text = text[: cut + 1]
+        end = offset + len(text.encode("utf-8"))
+    return text.splitlines(), end
 
 
 def stop_process(pid: int, timeout: float = 5.0) -> bool:
