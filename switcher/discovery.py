@@ -1,17 +1,48 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 SEARCH_SUBDIRS = ("", "build/bin", "build/Release", "bin", "build")
 
 MAX_SCAN_ENTRIES = 20_000
 
+#: Files that look like an engine but are launcher scripts or docs. A shell
+#: script named `strata` in terminal/bin is not an executable engine.
+NOT_EXECUTABLE_SUFFIXES = {"", ".sh", ".ps1", ".bat", ".cmd", ".py", ".txt", ".md"}
+EXECUTABLE_SUFFIXES = {".exe", ".com", ".bin"}
+EXECUTABLE_PERMISSION = 0o111
+
+
+def is_executable(path: Path) -> bool:
+    """Would Windows (or POSIX) actually run this file?"""
+    suffix = path.suffix.lower()
+    if sys.platform == "win32":
+        # Windows only starts what PE images/certain extensions declare; a
+        # `.bat` is run by cmd.exe, not as the process image we spawn.
+        return suffix in EXECUTABLE_SUFFIXES
+    if suffix in NOT_EXECUTABLE_SUFFIXES:
+        return False
+    try:
+        return bool(path.stat().st_mode & EXECUTABLE_PERMISSION)
+    except OSError:
+        return False
+
 
 def _names(binary: str) -> tuple[str, ...]:
     if binary.lower().endswith(".exe"):
         return (binary, binary[:-4])
     return (binary, f"{binary}.exe")
+
+
+def _pick(directory: Path, names: tuple[str, ...]) -> Path | None:
+    """First `names` entry in `directory` that is a real executable."""
+    for name in names:
+        candidate = directory / name
+        if candidate.is_file() and is_executable(candidate):
+            return candidate
+    return None
 
 
 def resolve_binary(path: str, binary: str) -> Path | None:
@@ -24,10 +55,9 @@ def resolve_binary(path: str, binary: str) -> Path | None:
         return None
 
     names = _names(binary)
-    for name in names:
-        candidate = root / name
-        if candidate.is_file():
-            return candidate
+    found = _pick(root, names)
+    if found is not None:
+        return found
 
     return _scan(root, names)
 
@@ -45,7 +75,9 @@ def _scan(root: Path, names: tuple[str, ...]) -> Path | None:
                     if budget <= 0:
                         return None
                     if entry.is_file(follow_symlinks=False) and entry.name in names:
-                        return Path(entry.path)
+                        candidate = Path(entry.path)
+                        if is_executable(candidate):
+                            return candidate
                     if depth < 4 and entry.is_dir(follow_symlinks=False):
                         queue.append((Path(entry.path), depth + 1))
         except OSError:
@@ -78,12 +110,11 @@ def discover_with(path: str, binary_names: tuple[str, ...]) -> tuple[str, str] |
         directory = root / sub if sub else root
         if not directory.is_dir():
             continue
-        for name in names:
-            candidate = directory / name
-            if candidate.is_file():
-                return str(directory), candidate.name
+        found = _pick(directory, names)
+        if found is not None:
+            return str(directory), found.name
 
-    found = _scan(root, names)
-    if found is not None:
-        return str(found.parent), found.name
+    hit = _scan(root, names)
+    if hit is not None:
+        return str(hit.parent), hit.name
     return None

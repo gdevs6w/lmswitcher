@@ -22,6 +22,7 @@ from .engines import (
     engine_spec,
     find_binary,
     find_launcher,
+    find_project_root,
     find_python,
     load_engine_cached,
     uses_config,
@@ -158,7 +159,8 @@ def launcher_argv(engine: Engine, spec: LaunchSpec) -> list[str] | None:
     script = find_launcher(engine)
     if script is None or engine.root is None:
         return None
-    python = find_python(engine.root)
+    project = find_project_root(engine.root) or engine.root
+    python = find_python(project) or find_python(engine.root)
     if python is None:
         return None
     argv = [str(python), str(script), "--engine", str(spec.flags.get("engine", engine.family))]
@@ -172,6 +174,13 @@ def launcher_argv(engine: Engine, spec: LaunchSpec) -> list[str] | None:
     if ready is not None:
         argv += ["--ready-file", str(ready)]
     return [*argv, *spec.extra_args]
+
+
+def project_root(engine: Engine | None) -> Path | None:
+    """The directory a wrapper engine must start in (its imports live there)."""
+    if engine is None or not uses_config(engine) or engine.root is None:
+        return None
+    return find_project_root(engine.root) or engine.root
 
 
 def ready_file_path(engine: Engine, spec: LaunchSpec) -> Path | None:
@@ -288,8 +297,9 @@ class ServerProcess:
     def workdir(self) -> str:
         # Wrapper-script engines import their own packages relative to the
         # project root, so they must start there, not next to the binary.
-        if self.engine is not None and uses_config(self.engine) and self.engine.root:
-            return str(self.engine.root)
+        root = project_root(self.engine)
+        if root is not None:
+            return str(root)
         return workdir_for(self.build.path)
 
     def start(self) -> list[str]:

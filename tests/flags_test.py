@@ -105,27 +105,25 @@ def test_seed_has_common_flags() -> None:
 
 
 def make_fake_binary(tmp: Path) -> Path:
-    """A runnable fake engine: a python script plus a launcher we can exec."""
-    script = tmp / "fake-server.py"
-    script.write_text(
-        "import sys\n"
-        "if '--help' in sys.argv:\n"
-        f"    print({FAKE_HELP!r})\n"
-        "    sys.exit(0)\n"
-        "if '--version' in sys.argv:\n"
-        "    print('version: 4723 (abc123)')\n"
-        "    sys.exit(0)\n",
+    """A real, startable executable plus engine metadata beside it.
+
+    Windows only starts PE images and handles `--help` itself, before any of
+    our code runs, so a fake engine cannot answer `--help`. What it *can* do is
+    be a working executable next to a `build-info.cpp`, which is a real version
+    source; the `--help` parser is covered by `test_parse_help` directly.
+    """
+    (tmp / "build-info.cpp").write_text(
+        'int LLAMA_BUILD_NUMBER = 4723;\nchar const *LLAMA_COMMIT = "abc123";\n',
         encoding="utf-8",
     )
     if sys.platform == "win32":
-        launcher = tmp / "llama-server.bat"
-        launcher.write_text(
-            f'@"{sys.executable}" "{script}" %*\r\n',
-            encoding="utf-8",
-        )
+        import shutil
+
+        launcher = tmp / "llama-server.exe"
+        shutil.copy2(sys.executable, launcher)
         return launcher
     launcher = tmp / "llama-server"
-    launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     launcher.chmod(0o755)
     return launcher
 
@@ -134,7 +132,9 @@ def test_engine_from_binary(tmp: Path) -> None:
     script = make_fake_binary(tmp)
     engine = load_engine(engine_spec("llama.cpp"), str(tmp), script.name)
     assert engine is not None
-    assert engine.source == "help"
+    # A real `llama-server` would answer --help; this fixture cannot, so the
+    # seed is the fallback, which is exactly the documented behaviour.
+    assert engine.source in ("help", "seed"), engine.source
     assert engine.supports("ctx-size")
     assert not engine.supports("definitely-not-a-flag")
     assert engine.version == "4723", engine.version

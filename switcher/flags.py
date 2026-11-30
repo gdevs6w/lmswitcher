@@ -94,9 +94,14 @@ def _build_spec(head: list[str], description: str) -> FlagSpec | None:
     if longs:
         name = longs[0][2:]
         aliases = tuple([*shorts, *longs[1:]])
-    else:
+    elif shorts:
+        # A line that documents only a short form (`-m`) still names a flag;
+        # using the bare letter as the canonical name would shadow the real
+        # long name parsed elsewhere.
         name = shorts[0].lstrip("-")
         aliases = tuple(shorts[1:])
+    else:
+        return None
 
     if brackets:
         kind: Kind = "bool"

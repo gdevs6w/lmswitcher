@@ -37,6 +37,7 @@ from .engines import (
     detect_engine,
     engine_choices,
     engine_spec,
+    find_binary,
     find_configs,
     find_launcher_for,
 )
@@ -160,6 +161,16 @@ class BuildForm(ModalScreen[Build | None]):
 
     def _discover_for(self, raw_path: str, engine: str) -> tuple[str, str] | None:
         spec = engine_spec(engine) if engine != AUTO_ENGINE else detect_engine(raw_path)
+        if spec is not None and spec.uses_config:
+            # Wrapper engines are recognized by their script; the engine binary
+            # is optional (a `strata` shell script in bin/ is not one).
+            hit = find_launcher_for(raw_path, spec)
+            if hit is not None:
+                _script, root = hit
+                binary = find_binary(spec, str(root), None)
+                if binary is not None:
+                    return str(root), binary.name
+                return str(root), ""
         if spec is None:
             return discover(raw_path)
         return discover_with(raw_path, spec.binaries)
@@ -219,9 +230,17 @@ class BuildForm(ModalScreen[Build | None]):
             self.notify("Path is required", severity="error")
             return
         found = self._discover_for(raw_path, engine)
+        spec = engine_spec(engine) if engine != AUTO_ENGINE else detect_engine(raw_path)
         if found is None:
-            hint = "llama-server" if engine == AUTO_ENGINE else f"{engine} binary"
-            self.notify(f"No {hint} found at that path", severity="error")
+            if spec is not None and spec.uses_config:
+                # A wrapper engine is identified by its script, not a binary.
+                self.notify(
+                    f"No {spec.launcher.replace('{root}/', '')} under that path",
+                    severity="error",
+                )
+            else:
+                hint = "llama-server" if engine == AUTO_ENGINE else f"{engine} binary"
+                self.notify(f"No {hint} found at that path", severity="error")
             return
         directory, binary = found
         self._result = Build(
@@ -258,13 +277,13 @@ class ProfileForm(ModalScreen[Profile | None]):
             self._spec = None
         self._runs: list = []
         self._run_path: str = ""
-        self._has_launcher = bool(
-            build is not None
-            and self._spec is not None
-            and self._spec.uses_config
-            and find_launcher_for(build.path, self._spec)
+        hit = (
+            find_launcher_for(build.path, self._spec)
+            if build is not None and self._spec is not None
+            else None
         )
-        if self._has_launcher and build is not None and self._spec is not None:
+        self._has_launcher = hit is not None
+        if hit is not None and build is not None and self._spec is not None:
             self._runs = find_configs(build.path, self._spec)
 
     @property

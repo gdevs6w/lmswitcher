@@ -305,20 +305,49 @@ def _fill_root(pattern: str, root: Path) -> Path:
     return Path(pattern.replace("{root}", str(root)).replace("/", os.sep))
 
 
+def find_project_root(start: Path | str) -> Path | None:
+    """Walk up from a build path to the directory a `{root}/...` pattern fits.
+
+    A build may point at `terminal/bin` or `terminal/engine-poly`; the wrapper
+    and the run configs live at the repository root above them.
+    """
+    base = Path(start).expanduser()
+    if base.is_file():
+        base = base.parent
+    for candidate in [base, *base.parents]:
+        if (candidate / "terminal" / "serve" / "server.py").is_file():
+            return candidate
+        if list(candidate.glob("terminal/strata-*.json")):
+            return candidate
+    return None
+
+
 def find_launcher(engine: Engine) -> Path | None:
     """The wrapper script that starts the HTTP server, if this engine has one."""
     if not engine.launcher or engine.root is None:
         return None
-    path = _fill_root(engine.launcher, engine.root)
-    return path if path.is_file() else None
+    for root in (engine.root, find_project_root(engine.root)):
+        if root is None:
+            continue
+        path = _fill_root(engine.launcher, root)
+        if path.is_file():
+            return path
+    return None
 
 
-def find_launcher_for(build_path: str | Path, spec: EngineSpec) -> Path | None:
-    """The wrapper script for a build directory, without loading a full engine."""
+def find_launcher_for(build_path: str | Path, spec: EngineSpec) -> tuple[Path, Path] | None:
+    """The wrapper script and the project root for a build directory."""
     if not spec.launcher:
         return None
-    path = _fill_root(spec.launcher, Path(build_path).expanduser())
-    return path if path.is_file() else None
+    base = Path(build_path).expanduser()
+    roots = [base, find_project_root(base)]
+    for root in roots:
+        if root is None:
+            continue
+        path = _fill_root(spec.launcher, root)
+        if path.is_file():
+            return path, root
+    return None
 
 
 def uses_config(engine: Engine | None) -> bool:
@@ -331,20 +360,14 @@ def find_configs(root: Path | str, spec: EngineSpec) -> list[Path]:
     if not spec.config_glob:
         return []
     base = Path(root).expanduser()
-    pattern = _fill_root(spec.config_glob, base)
-    suffix = pattern.suffix or ".json"
-    directory = pattern.parent
-    if not directory.is_dir():
-        # The build root may not be the project root (binary lives in a subdir);
-        # walk up a little and try again.
-        for parent in list(base.parents)[:3]:
-            alt = _fill_root(spec.config_glob, parent)
-            if alt.parent.is_dir():
-                directory = alt.parent
-                break
-        else:
-            return []
-    return sorted(directory.glob("*" + suffix))
+    for candidate in (base, find_project_root(base)):
+        if candidate is None:
+            continue
+        pattern = _fill_root(spec.config_glob, candidate)
+        directory = pattern.parent
+        if directory.is_dir():
+            return sorted(directory.glob("*" + (pattern.suffix or ".json")))
+    return []
 
 
 def read_run_config(path: Path) -> dict:
@@ -556,7 +579,25 @@ def load_engine_cached(
 ) -> Engine | None:
     found = find_binary(spec, path, binary)
     if found is None:
-        return None
+        # Wrapper engines (strata) are started by their Python script; the
+        # engine binary may live in a subfolder we were not pointed at.
+        root = find_project_root(path)
+        if not explicit or root is None or find_launcher_for(root, spec) is None:
+            return None
+        return Engine(
+            family=spec.family,
+            binary=Path(root),
+            specs=spec.seed_specs(),
+            source="seed",
+            needs_host_port=spec.needs_host_port,
+            server_flag=spec.server_flag,
+            health_path=spec.health_path,
+            args_hint=spec.args_hint,
+            port_hint=spec.port_hint,
+            root=root,
+            launcher=spec.launcher,
+            config_glob=spec.config_glob,
+        )
     key = _cache_key(found) + f"|{spec.family}|{int(explicit)}"
     cache = _cache_load()
     entry = cache.get(key)
