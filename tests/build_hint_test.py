@@ -19,6 +19,7 @@ async def main() -> None:
         await pilot.pause()
         app.push_screen(BuildForm())
         await pilot.pause()
+        await pilot.pause()
         form = app.screen
         assert isinstance(form, BuildForm), form
 

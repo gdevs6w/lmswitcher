@@ -25,11 +25,10 @@ def config_path() -> Path:
 @dataclass
 class Profile:
     name: str
-    args: list[str] = field(default_factory=list)
+    #: The engine's own arguments, with `{placeholders}` filled from the run.
+    command: str = ""
     port: int = 8080
     env: dict[str, str] = field(default_factory=dict)
-    flags: dict[str, object] = field(default_factory=dict)
-    extra_args: list[str] = field(default_factory=list)
     #: Run config a wrapper-script engine starts from (strata's strata-*.json).
     config: str = ""
 
@@ -51,16 +50,37 @@ class Build:
 class Config:
     builds: list[Build] = field(default_factory=list)
     model_dirs: list[str] = field(default_factory=list)
+    #: Favorite flags per engine family, shown above the rest in the editor.
+    favorites: dict[str, list[str]] = field(default_factory=dict)
+
+
+def _legacy_command(raw: dict) -> str:
+    """Older profiles stored `args`/`flags`; fold them into one command line."""
+    from .spec import quote
+
+    if "command" in raw:
+        return str(raw["command"])
+    tokens = [str(token) for token in raw.get("args", [])]
+    tokens += [str(token) for token in raw.get("extra_args", [])]
+    flags = raw.get("flags") or {}
+    if flags:
+        tokens = []
+        for name, value in flags.items():
+            tokens.append(f"--{name}")
+            if isinstance(value, bool):
+                if not value:
+                    tokens.pop()
+            elif value is not None:
+                tokens.append(quote(str(value)))
+    return " ".join(tokens)
 
 
 def _profile_from_dict(raw: dict) -> Profile:
     return Profile(
         name=raw["name"],
-        args=list(raw.get("args", [])),
+        command=_legacy_command(raw),
         port=int(raw.get("port", 8080)),
         env=dict(raw.get("env", {})),
-        flags=dict(raw.get("flags", {})),
-        extra_args=list(raw.get("extra_args", [])),
         config=raw.get("config", ""),
     )
 
@@ -82,9 +102,17 @@ def load_config(path: Path | None = None) -> Config:
     if not path.is_file():
         return Config()
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    favorites = raw.get("favorites", {})
     return Config(
         builds=[_build_from_dict(b) for b in raw.get("build", [])],
         model_dirs=[str(d) for d in raw.get("model_dirs", [])],
+        favorites={
+            str(family): [str(flag) for flag in flags]
+            for family, flags in favorites.items()
+            if isinstance(flags, list)
+        }
+        if isinstance(favorites, dict)
+        else {},
     )
 
 
@@ -103,11 +131,9 @@ def save_config(config: Config, path: Path | None = None) -> Path:
                 "profile": [
                     {
                         "name": p.name,
-                        "args": p.args,
+                        "command": p.command,
                         "port": p.port,
                         "env": p.env,
-                        "flags": p.flags,
-                        "extra_args": p.extra_args,
                         "config": p.config,
                     }
                     for p in build.profiles
@@ -116,6 +142,9 @@ def save_config(config: Config, path: Path | None = None) -> Path:
             for build in config.builds
         ],
         "model_dirs": config.model_dirs,
+        "favorites": {
+            family: list(flags) for family, flags in config.favorites.items() if flags
+        },
     }
     path.write_text(tomli_w.dumps(data), encoding="utf-8")
     return path

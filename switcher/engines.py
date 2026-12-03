@@ -1,13 +1,13 @@
 """Engine descriptions loaded from data, not code.
 
 `switcher/data/engines.toml` is the single source of truth: binary names,
-fallback flag seeds, which flags prove an engine's identity, whether it has a
-port concept, how its version is reported, and which processes belong to it.
-A user file (``%APPDATA%/switcher/engines.toml``) is merged on top, so adding
-an engine or fixing a fork needs no Python changes.
+fallback flag seeds, which flags prove an engine's identity, how the engine is
+started (a command template), where its version is reported, and which
+processes belong to it. A user file (``%APPDATA%/switcher/engines.toml``) is
+merged on top, so adding an engine or fixing a fork needs no Python changes.
 
 What stays in code is what is genuinely logic, not data: parsing ``--help``,
-merging it over a seed, and rendering flags back into argv.
+merging it over a seed, and expanding the launch template.
 """
 
 from __future__ import annotations
@@ -25,6 +25,9 @@ from .flags import FlagSpec, merge_specs, normalize, parse_help
 
 DATA_DIR = Path(__file__).parent / "data"
 AUTO_ENGINE = "auto"
+DEFAULT_COMMAND = "{binary} {args}"
+#: How to tell the engine is up: HTTP, the wrapper's ready file, or just "alive".
+HEALTH_MODES = ("http", "ready-file", "none")
 
 
 @dataclass
@@ -37,29 +40,43 @@ class EngineSpec:
     seed: str = ""
     markers: tuple[str, ...] = ()
     path_markers: tuple[str, ...] = ()
-    needs_host_port: bool = True
-    server_flag: str = ""
     version_files: tuple[str, ...] = ("--version",)
     health_path: str = "/health"
     process_names: tuple[str, ...] = ()
-    #: Example arguments for the profile form (engine-specific flag names).
-    args_hint: str = ""
+    #: How to start the engine. `{binary}` is the executable and `{args}` is the
+    #: profile's own argument string; `{port}`/`{host}`/`{root}` also work.
+    command: str = DEFAULT_COMMAND
+    #: Used instead of `command` when the wrapper script is present. Its extra
+    #: placeholders are `{python}`, `{launcher}`, `{config}` and `{ready}`.
+    wrapper_command: str = ""
+    #: Flag that redirects the engine's output to a file (e.g. "log-file").
+    #: The starter adds it automatically so the console can reattach after a
+    #: TUI restart; wrapper engines keep their log path in the run config.
+    log_flag: str = ""
+    #: Key in a wrapper's run config that names the log file (e.g. "log").
+    log_config_key: str = ""
+    #: Whether this engine must be started with a run config file.
+    needs_config: bool = False
+    #: Whether the wrapper passes `{args}` on to the engine (false: config only).
+    takes_engine_args: bool = True
+    #: Flags the wrapper parses itself, so they stay on its command line.
+    wrapper_flags: tuple[str, ...] = ()
+    #: "http", "ready-file" or "none"; see HEALTH_MODES.
+    health: str = "http"
+    #: Optional regex for one `--help` line; groups `flags` and `desc`.
+    help_regex: str = ""
+    #: Example arguments shown in the profile form.
+    command_hint: str = ""
     #: Default port shown in the profile form; "" means the engine has no port.
     port_hint: str = ""
-    #: Some engines are started through a wrapper script that takes a JSON run
-    #: config (strata: `python serve/server.py --engine strata --config X.json`).
-    #: Empty means the binary itself is the server.
+    #: Path pattern of the wrapper script, when the engine has one.
     launcher: str = ""
     #: Directory, relative to the engine root, holding run configs to choose from.
     config_glob: str = ""
 
     @property
-    def has_port(self) -> bool:
-        return bool(self.port_hint)
-
-    @property
-    def uses_config(self) -> bool:
-        return bool(self.launcher)
+    def has_wrapper(self) -> bool:
+        return bool(self.wrapper_command)
 
     def seed_specs(self) -> dict[str, FlagSpec]:
         return load_seed(self.seed)
@@ -68,21 +85,31 @@ class EngineSpec:
 @dataclass
 class Engine:
     family: str
-    binary: Path
+    binary: Path | None = None
     specs: dict[str, FlagSpec] = field(default_factory=dict)
     version: str | None = None
     source: str = "seed"
-    needs_host_port: bool = True
-    server_flag: str = ""
     health_path: str = "/health"
-    args_hint: str = ""
-    port_hint: str = ""
+    command: str = DEFAULT_COMMAND
+    wrapper_command: str = ""
+    #: Flag that redirects the engine's output to a file (e.g. "log-file").
+    log_flag: str = ""
+    #: Key in a wrapper's run config that names the log file (e.g. "log").
+    log_config_key: str = ""
+    #: Whether this engine must be started with a run config file.
+    needs_config: bool = False
+    #: Whether the wrapper passes `{args}` on to the engine.
+    takes_engine_args: bool = True
+    #: Flags the wrapper parses itself, so they stay on its command line.
+    wrapper_flags: tuple[str, ...] = ()
+    #: "http", "ready-file" or "none".
+    health: str = "http"
+    #: Optional regex for one `--help` line; groups `flags` and `desc`.
+    help_regex: str = ""
     #: Root the build's paths are relative to (the engine checkout).
     root: Path | None = None
-    #: Wrapper script that starts the HTTP server (strata). Empty = binary is the server.
+    #: Path pattern of the wrapper script, when the engine has one.
     launcher: str = ""
-    #: Glob for run configs the user can pick from.
-    config_glob: str = ""
 
     def spec(self, name: str) -> FlagSpec | None:
         return self.specs.get(name)
@@ -107,7 +134,6 @@ class Engine:
 # --------------------------------------------------------------------------- #
 
 _SEEDS: dict[str, dict[str, FlagSpec]] = {}
-_PRESETS: dict[str, dict[str, dict[str, object]]] = {}
 _ENGINES: list[EngineSpec] = []
 
 
@@ -139,8 +165,27 @@ def _flag_from_table(name: str, table: dict) -> FlagSpec:
     )
 
 
+def _check_templates(table: dict) -> None:
+    from .spec import unknown_placeholders
+
+    for key in ("command", "wrapper_command"):
+        template = table.get(key, "")
+        unknown = unknown_placeholders(template)
+        if unknown:
+            raise RuntimeError(
+                f"engine {table.get('family')!r}: unknown placeholder(s) "
+                f"{', '.join('{' + name + '}' for name in unknown)} in {key}"
+            )
+
+
 def _spec_from_table(table: dict) -> EngineSpec:
     family = table["family"]
+    _check_templates(table)
+    health = table.get("health", "http")
+    if health not in HEALTH_MODES:
+        raise RuntimeError(
+            f"engine {family!r}: health must be one of {', '.join(HEALTH_MODES)}, got {health!r}"
+        )
     return EngineSpec(
         family=family,
         label=table.get("label", family),
@@ -148,12 +193,19 @@ def _spec_from_table(table: dict) -> EngineSpec:
         seed=table.get("seed", ""),
         markers=tuple(table.get("markers", ())),
         path_markers=tuple(table.get("path_markers", ())),
-        needs_host_port=bool(table.get("needs_host_port", True)),
-        server_flag=table.get("server_flag", ""),
         version_files=tuple(table.get("version_files", ("--version",))),
         health_path=table.get("health_path", "/health"),
         process_names=tuple(table.get("process_names", ())),
-        args_hint=table.get("args_hint", ""),
+        command=table.get("command", DEFAULT_COMMAND),
+        wrapper_command=table.get("wrapper_command", ""),
+        log_flag=table.get("log_flag", ""),
+        log_config_key=table.get("log_config_key", ""),
+        needs_config=bool(table.get("needs_config", False)),
+        takes_engine_args=bool(table.get("takes_engine_args", True)),
+        wrapper_flags=tuple(table.get("wrapper_flags", ())),
+        health=health,
+        help_regex=table.get("help_regex", ""),
+        command_hint=table.get("command_hint", ""),
         port_hint=str(table.get("port_hint", "")),
         launcher=table.get("launcher", ""),
         config_glob=table.get("config_glob", ""),
@@ -186,7 +238,7 @@ def _merge_user(data: dict, user: dict) -> dict:
 
 
 def _load_all() -> None:
-    global _SEEDS, _PRESETS, _ENGINES
+    global _SEEDS, _ENGINES
     data = _read_toml(DATA_DIR / "engines.toml")
     user_path = _user_config_path()
     if user_path is not None:
@@ -196,40 +248,14 @@ def _load_all() -> None:
         seed_name: {normalize(flag): _flag_from_table(flag, table) for flag, table in flags.items()}
         for seed_name, flags in data.get("seeds", {}).items()
     }
-    _PRESETS = {
-        family: {name: dict(values) for name, values in presets.items()}
-        for family, presets in data.get("presets", {}).items()
-    }
     _ENGINES = [_spec_from_table(table) for table in data.get("engine", [])]
 
 
 def reload_engines() -> None:
     """Drop cached data so a changed engines.toml is picked up."""
-    global _SEEDS, _PRESETS, _ENGINES
-    _SEEDS, _PRESETS, _ENGINES = {}, {}, []
+    global _SEEDS, _ENGINES
+    _SEEDS, _ENGINES = {}, []
     all_engines()
-
-
-def load_presets(family: str) -> dict[str, dict[str, object]]:
-    """Presets for an engine family, falling back to its seed name."""
-    if not _SEEDS:
-        _load_all()
-    if family in _PRESETS:
-        return dict(_PRESETS[family])
-    spec = engine_spec(family) if family else None
-    if spec is not None and spec.seed in _PRESETS:
-        return dict(_PRESETS[spec.seed])
-    return {}
-
-
-def find_preset(name: str) -> dict[str, object] | None:
-    """A preset by name from any engine (first match)."""
-    if not _SEEDS:
-        _load_all()
-    for presets in _PRESETS.values():
-        if name in presets:
-            return dict(presets[name])
-    return None
 
 
 def all_engines() -> list[EngineSpec]:
@@ -284,6 +310,15 @@ def process_names() -> set[str]:
     return names
 
 
+def launcher_names() -> set[str]:
+    """Basenames of wrapper scripts across engines (`server.py` for strata)."""
+    names: set[str] = set()
+    for spec in all_engines():
+        if spec.launcher:
+            names.add(Path(spec.launcher.replace("\\", "/")).name.lower())
+    return names
+
+
 def default_binary() -> str:
     for spec in all_engines():
         if spec.binaries:
@@ -292,7 +327,7 @@ def default_binary() -> str:
 
 
 # --------------------------------------------------------------------------- #
-# probing a concrete binary
+# paths: root, wrapper script, run configs
 # --------------------------------------------------------------------------- #
 
 
@@ -305,33 +340,23 @@ def _fill_root(pattern: str, root: Path) -> Path:
     return Path(pattern.replace("{root}", str(root)).replace("/", os.sep))
 
 
-def find_project_root(start: Path | str) -> Path | None:
-    """Walk up from a build path to the directory a `{root}/...` pattern fits.
+def find_project_root(start: Path | str, launcher: str) -> Path | None:
+    """Walk up from a build path to the directory the launcher pattern fits.
 
     A build may point at `terminal/bin` or `terminal/engine-poly`; the wrapper
-    and the run configs live at the repository root above them.
+    lives at the repository root above them.
     """
+    if not launcher:
+        return None
     base = Path(start).expanduser()
     if base.is_file():
         base = base.parent
     for candidate in [base, *base.parents]:
-        if (candidate / "terminal" / "serve" / "server.py").is_file():
-            return candidate
-        if list(candidate.glob("terminal/strata-*.json")):
-            return candidate
-    return None
-
-
-def find_launcher(engine: Engine) -> Path | None:
-    """The wrapper script that starts the HTTP server, if this engine has one."""
-    if not engine.launcher or engine.root is None:
-        return None
-    for root in (engine.root, find_project_root(engine.root)):
-        if root is None:
+        try:
+            if _fill_root(launcher, candidate).is_file():
+                return candidate
+        except OSError:
             continue
-        path = _fill_root(engine.launcher, root)
-        if path.is_file():
-            return path
     return None
 
 
@@ -340,8 +365,9 @@ def find_launcher_for(build_path: str | Path, spec: EngineSpec) -> tuple[Path, P
     if not spec.launcher:
         return None
     base = Path(build_path).expanduser()
-    roots = [base, find_project_root(base)]
-    for root in roots:
+    if base.is_file():
+        base = base.parent
+    for root in (base, find_project_root(base, spec.launcher)):
         if root is None:
             continue
         path = _fill_root(spec.launcher, root)
@@ -350,9 +376,17 @@ def find_launcher_for(build_path: str | Path, spec: EngineSpec) -> tuple[Path, P
     return None
 
 
-def uses_config(engine: Engine | None) -> bool:
-    """True when the engine can only be started through its wrapper script."""
-    return engine is not None and find_launcher(engine) is not None
+def find_launcher(engine: Engine) -> Path | None:
+    """The wrapper script that starts the HTTP server, if this engine has one."""
+    if not engine.launcher or engine.root is None:
+        return None
+    for root in (engine.root, find_project_root(engine.root, engine.launcher)):
+        if root is None:
+            continue
+        path = _fill_root(engine.launcher, root)
+        if path.is_file():
+            return path
+    return None
 
 
 def find_configs(root: Path | str, spec: EngineSpec) -> list[Path]:
@@ -360,7 +394,8 @@ def find_configs(root: Path | str, spec: EngineSpec) -> list[Path]:
     if not spec.config_glob:
         return []
     base = Path(root).expanduser()
-    for candidate in (base, find_project_root(base)):
+    roots = [base, find_project_root(base, spec.launcher)]
+    for candidate in roots:
         if candidate is None:
             continue
         pattern = _fill_root(spec.config_glob, candidate)
@@ -405,6 +440,11 @@ def find_python(root: Path) -> Path | None:
         if candidate.is_file():
             return candidate
     return None
+
+
+# --------------------------------------------------------------------------- #
+# probing a concrete binary
+# --------------------------------------------------------------------------- #
 
 
 def _run(binary: Path, workdir: str, flag: str) -> str:
@@ -480,15 +520,59 @@ def _looks_like(spec: EngineSpec, found: Path, path: str) -> bool:
     return any(marker in haystack for marker in spec.path_markers)
 
 
+def _root_for(path: str, found: Path | None) -> Path:
+    base = Path(path).expanduser()
+    if base.is_dir():
+        return base
+    return found.parent if found is not None else base
+
+
+def _engine_from_spec(
+    spec: EngineSpec,
+    binary: Path | None,
+    root: Path,
+    specs: dict[str, FlagSpec],
+    *,
+    version: str | None = None,
+    source: str = "seed",
+) -> Engine:
+    return Engine(
+        family=spec.family,
+        binary=binary,
+        specs=specs,
+        version=version,
+        source=source,
+        health_path=spec.health_path,
+        command=spec.command,
+        wrapper_command=spec.wrapper_command,
+        log_flag=spec.log_flag,
+        log_config_key=spec.log_config_key,
+        needs_config=spec.needs_config,
+        takes_engine_args=spec.takes_engine_args,
+        wrapper_flags=spec.wrapper_flags,
+        health=spec.health,
+        help_regex=spec.help_regex,
+        root=root,
+        launcher=spec.launcher,
+    )
+
+
 def load_engine(
     spec: EngineSpec, path: str, binary: str | None, explicit: bool = False
 ) -> Engine | None:
     found = find_binary(spec, path, binary)
+    launcher = find_launcher_for(path, spec)
     if found is None:
-        return None
+        # A wrapper engine (strata) is started by its Python script; the engine
+        # binary may live in a subfolder we were not pointed at.
+        if launcher is None or not explicit:
+            return None
+        script, root = launcher
+        return _engine_from_spec(spec, None, root, spec.seed_specs())
+
     workdir = workdir_for(path)
     text = _run(found, workdir, "--help")
-    parsed = parse_help(text) if text else {}
+    parsed = parse_help(text, spec.help_regex) if text else {}
     seed = spec.seed_specs()
     recognized = explicit or _looks_like(spec, found, path)
 
@@ -501,20 +585,14 @@ def load_engine(
         # Unknown binary: do not pretend it is this engine.
         return None
 
-    return Engine(
-        family=spec.family,
-        binary=found,
-        specs=specs,
+    root = launcher[1] if launcher is not None else _root_for(path, found)
+    return _engine_from_spec(
+        spec,
+        found,
+        root,
+        specs,
         version=_version_from_files(found, spec),
         source=source,
-        needs_host_port=spec.needs_host_port,
-        server_flag=spec.server_flag,
-        health_path=spec.health_path,
-        args_hint=spec.args_hint,
-        port_hint=spec.port_hint,
-        root=Path(path).expanduser() if Path(path).expanduser().is_dir() else found.parent,
-        launcher=spec.launcher,
-        config_glob=spec.config_glob,
     )
 
 
@@ -522,7 +600,7 @@ def load_engine(
 # on-disk cache (probing --help is not free)
 # --------------------------------------------------------------------------- #
 
-CACHE_VERSION = 4
+CACHE_VERSION = 7
 
 
 def cache_path() -> Path:
@@ -532,19 +610,30 @@ def cache_path() -> Path:
     return Path.home() / ".cache" / "switcher" / "engines.json"
 
 
+#: The cache file is read once per process; probing is expensive, stat-ing the
+#: JSON on every profile/build click is not free either.
+_CACHE_DATA: dict[str, dict] | None = None
+
+
 def _cache_load() -> dict[str, dict]:
+    global _CACHE_DATA
+    if _CACHE_DATA is not None:
+        return _CACHE_DATA
     path = cache_path()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
+        data = {}
     if data.get("__version__") != CACHE_VERSION:
-        return {}
+        data = {}
     entries = data.get("engines", {})
-    return entries if isinstance(entries, dict) else {}
+    _CACHE_DATA = entries if isinstance(entries, dict) else {}
+    return _CACHE_DATA
 
 
 def _cache_save(data: dict[str, dict]) -> None:
+    global _CACHE_DATA
+    _CACHE_DATA = data
     path = cache_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -571,6 +660,7 @@ def _spec_to_table(spec: FlagSpec) -> dict:
         "default": spec.default,
         "optional_value": spec.optional_value,
         "help": spec.help,
+        "raw_help": spec.raw_help,
     }
 
 
@@ -579,43 +669,21 @@ def load_engine_cached(
 ) -> Engine | None:
     found = find_binary(spec, path, binary)
     if found is None:
-        # Wrapper engines (strata) are started by their Python script; the
-        # engine binary may live in a subfolder we were not pointed at.
-        root = find_project_root(path)
-        if not explicit or root is None or find_launcher_for(root, spec) is None:
-            return None
-        return Engine(
-            family=spec.family,
-            binary=Path(root),
-            specs=spec.seed_specs(),
-            source="seed",
-            needs_host_port=spec.needs_host_port,
-            server_flag=spec.server_flag,
-            health_path=spec.health_path,
-            args_hint=spec.args_hint,
-            port_hint=spec.port_hint,
-            root=root,
-            launcher=spec.launcher,
-            config_glob=spec.config_glob,
-        )
+        return load_engine(spec, path, binary, explicit)
+
+    launcher = find_launcher_for(path, spec)
     key = _cache_key(found) + f"|{spec.family}|{int(explicit)}"
     cache = _cache_load()
     entry = cache.get(key)
+    root = launcher[1] if launcher is not None else _root_for(path, found)
     if entry:
-        return Engine(
-            family=spec.family,
-            binary=found,
-            specs={name: FlagSpec(**table) for name, table in entry["specs"].items()},
+        return _engine_from_spec(
+            spec,
+            found,
+            root,
+            {name: FlagSpec(**table) for name, table in entry["specs"].items()},
             version=entry.get("version"),
             source=entry.get("source", "cache"),
-            needs_host_port=spec.needs_host_port,
-            server_flag=spec.server_flag,
-            health_path=spec.health_path,
-            args_hint=spec.args_hint,
-            port_hint=spec.port_hint,
-            root=Path(path).expanduser() if Path(path).expanduser().is_dir() else found.parent,
-            launcher=spec.launcher,
-            config_glob=spec.config_glob,
         )
     engine = load_engine(spec, path, binary, explicit)
     if engine is not None:
@@ -626,10 +694,3 @@ def load_engine_cached(
         }
         _cache_save(cache)
     return engine
-
-
-def load_engine_for_family(family: str, path: str, binary: str | None) -> Engine | None:
-    spec = engine_spec(family)
-    if spec is None:
-        return None
-    return load_engine_cached(spec, path, binary)

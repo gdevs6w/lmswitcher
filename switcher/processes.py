@@ -7,9 +7,11 @@ which binary".
 
 from __future__ import annotations
 
-import os
+import json
 import re
 import socket
+import tempfile
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,13 +22,29 @@ except ImportError:  # pragma: no cover - psutil is a hard dependency of the UI
 
 from .config import Config
 from .discovery import resolve_binary
-from .engines import process_names
+from .engines import Engine, EngineSpec, launcher_names, process_names
 
 
 def _process_names() -> set[str]:
     names = process_names()
     # Variants seen in the wild: `llama_server`, `strata_server`.
     return names | {name.replace("-", "_") for name in names}
+
+
+def _looks_like_wrapper(cmdline: list[str]) -> bool:
+    """A wrapper engine runs as `python .../server.py`, not under its engine name.
+
+    Without this the strata HTTP server is invisible: the process is
+    `python.exe`, so it never matches `process_names()`.
+    """
+    launchers = launcher_names()
+    if not launchers:
+        return False
+    for token in cmdline:
+        name = Path(token.replace("\\", "/")).name.lower()
+        if name in launchers:
+            return True
+    return False
 
 
 _PORT_ARG_RE = re.compile(r"(?:--port|-p)[ =](\d+)")
@@ -68,6 +86,69 @@ def _is_port_listening(port: int, host: str = "127.0.0.1") -> bool:
         return sock.connect_ex((host, port)) == 0
 
 
+def check_health(port: int, path: str = "/health", timeout: float = 0.4) -> bool:
+    """True when the engine's HTTP API answers 2xx on this port."""
+    if not port:
+        return False
+    url = f"http://127.0.0.1:{port}{path}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            return 200 <= response.status < 300
+    except Exception:
+        return False
+
+
+def ready_file_path(family: str, port: int) -> Path:
+    """Where a wrapper publishes its instance record."""
+    return Path(tempfile.gettempdir()) / "switcher" / f"{family}-{port or 0}.ready.json"
+
+
+def _pid_alive(pid: int) -> bool:
+    if psutil is None:
+        return True
+    try:
+        return psutil.pid_exists(pid)
+    except psutil.Error:
+        return False
+
+
+def _ready_state(family: str, port: int, pid: int | None) -> bool | None:
+    """Ready-file state: True/False, or None when the file is unusable."""
+    path = ready_file_path(family, port)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("api_state") != "ready":
+        return False
+    ready_pid = data.get("pid")
+    if isinstance(ready_pid, int):
+        if pid is not None and ready_pid != pid:
+            return None
+        if not _pid_alive(ready_pid):
+            return None
+    return True
+
+
+def check_engine_health(
+    engine: Engine | EngineSpec | None, port: int, pid: int | None = None
+) -> bool:
+    """Ask the engine's declared health source, not one hardcoded convention."""
+    if engine is None:
+        return check_health(port)
+    if engine.health == "none":
+        return True
+    if engine.health == "ready-file":
+        ready = _ready_state(engine.family, port, pid)
+        if ready is not None:
+            return ready
+        # The wrapper was not started with --ready-file (their own run-*.bat,
+        # for example), so fall back to the HTTP endpoint.
+    return check_health(port, engine.health_path)
+
+
 def _port_from_cmdline(cmdline: list[str]) -> int | None:
     for index, token in enumerate(cmdline):
         match = _PORT_ARG_RE.match(token)
@@ -90,6 +171,33 @@ def _matches_build(exe: str, build_path: str) -> bool:
         )
     except OSError:
         return False
+
+
+def _cmdline_inside(cmdline: list[str], build_path: str) -> bool:
+    """A wrapper script lives inside the build, even when `exe` is python.exe."""
+    try:
+        root = str(Path(build_path).expanduser().resolve()).lower()
+    except OSError:
+        return False
+    for token in cmdline:
+        if not token or token.startswith("-"):
+            continue
+        try:
+            if str(Path(token).resolve()).lower().startswith(root):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _build_name_for(exe: str, cmdline: list[str], builds: list) -> str | None:
+    for build in builds:
+        if exe and _matches_build(exe, build.path):
+            return build.name
+    for build in builds:
+        if _cmdline_inside(cmdline, build.path):
+            return build.name
+    return None
 
 
 def scan_builds(config: Config) -> list[ScannedBuild]:
@@ -120,24 +228,26 @@ def list_servers(config: Config) -> list[RunningServer]:
     """Live engine processes, annotated with the build they belong to."""
     if psutil is None:
         return []
+    from .runner import resolve_engine_spec
+
+    specs = {build.name: resolve_engine_spec(build) for build in config.builds}
     servers: list[RunningServer] = []
     names = _process_names()
     for proc in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
         name = _proc_name(proc)
-        if name not in names:
-            continue
         try:
             info = proc.info
             cmdline = list(info.get("cmdline") or [])
             exe = info.get("exe") or (cmdline[0] if cmdline else "")
         except (psutil.Error, OSError):
             continue
+        if name not in names and not (
+            _looks_like_wrapper(cmdline) and _port_from_cmdline(cmdline) is not None
+        ):
+            continue
         port = _port_from_cmdline(cmdline)
-        build_name = None
-        for build in config.builds:
-            if exe and _matches_build(exe, build.path):
-                build_name = build.name
-                break
+        build_name = _build_name_for(exe, cmdline, config.builds)
+        spec = specs.get(build_name) if build_name else None
         listening = bool(port and _is_port_listening(port))
         status = "listening" if listening else ("starting" if port else "running")
         servers.append(
@@ -150,7 +260,7 @@ def list_servers(config: Config) -> list[RunningServer]:
                 listening=listening,
                 status=status,
                 cmdline=cmdline,
-                log_path=log_path_for(cmdline),
+                log_path=log_path_for(cmdline, spec),
             )
         )
     servers.sort(key=lambda s: (s.build_name or "~", s.pid))
@@ -167,25 +277,36 @@ def _arg_after(cmdline: list[str], flag: str) -> str | None:
     return None
 
 
-def log_path_for(cmdline: list[str]) -> str | None:
+def log_path_for(
+    cmdline: list[str], engine: Engine | EngineSpec | None = None
+) -> str | None:
     """Where this process writes its log, when it writes one.
 
-    A wrapper (strata) records the path in its run config; llama.cpp only
-    writes to stdout unless `--log-file` is given.
+    The engine decides which flag (if any) names the file and whether a run
+    config carries the path; without an engine, the old common conventions are
+    still accepted for externally started processes.
     """
-    for flag in ("--log", "--log-file"):
+    if engine is not None:
+        flags = [f"--{engine.log_flag}"] if engine.log_flag else []
+        config_key = engine.log_config_key
+    else:
+        flags = ["--log", "--log-file"]
+        config_key = "log"
+    for flag in flags:
         direct = _arg_after(cmdline, flag)
         if direct:
             candidate = Path(direct)
             if candidate.is_file():
                 return str(candidate)
+    if not config_key:
+        return None
     for flag in ("--config", "-config"):
         config = _arg_after(cmdline, flag)
         if not config:
             continue
         from .engines import read_run_config
 
-        log = read_run_config(Path(config)).get("log")
+        log = read_run_config(Path(config)).get(config_key)
         if isinstance(log, str) and Path(log).is_file():
             return log
     return None
@@ -245,7 +366,3 @@ def stop_process(pid: int, timeout: float = 5.0) -> bool:
     except psutil.Error:
         return False
     return True
-
-
-def current_os_user() -> str:
-    return os.environ.get("USERNAME") or os.environ.get("USER") or ""

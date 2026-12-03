@@ -7,7 +7,7 @@ import _isolate
 
 _isolate.self_check()
 
-from textual.widgets import ListView  # noqa: E402
+from textual.widgets import Button, ListView  # noqa: E402
 
 from switcher.app import SwitcherApp  # noqa: E402
 from switcher.config import Build, Config, Profile  # noqa: E402
@@ -24,7 +24,7 @@ def fake_build(tmp: Path) -> Build:
         name="fake",
         path=sys.executable,
         binary="python",
-        profiles=[Profile(name="p1", args=["-c", script], port=18080)],
+        profiles=[Profile(name="p1", command=f'-c "{script}"', port=18080)],
     )
 
 
@@ -41,8 +41,17 @@ async def test_enter_starts(tmp: Path) -> None:
         await pilot.press("enter")  # build list -> focus profiles
         await pilot.pause()
         assert app.query_one("#profile-list", ListView).has_focus, "focus not moved to profiles"
-        await pilot.press("enter")  # profile list -> start
+        # Enter no longer starts: the start button lives in the right pane.
+        await pilot.press("enter")
         await pilot.pause()
+        assert app.server is None, "Enter must not start a profile"
+        await asyncio.sleep(0.1)
+        await pilot.pause()
+        app.query_one("#detail-start", Button).press()
+        for _ in range(200):
+            if app.server is not None and app.server.running:
+                break
+            await asyncio.sleep(0.02)
         assert app.server is not None and app.server.running, "server did not start"
         assert app.server.profile.name == "p1"
         for _ in range(100):
@@ -51,7 +60,7 @@ async def test_enter_starts(tmp: Path) -> None:
             await asyncio.sleep(0.03)
         assert any("loading model" in line for line in app._last_log_tail), app._last_log_tail
         app.action_stop()
-    print("enter starts ok")
+    print("button starts ok")
 
 
 async def test_enter_without_profile_warns(tmp: Path) -> None:
@@ -79,7 +88,7 @@ async def test_early_exit_reported(tmp: Path) -> None:
         profiles=[
             Profile(
                 name="bad",
-                args=["-c", "import sys; print('boom: bad model'); sys.exit(3)"],
+                command='-c "import sys; print(\'boom: bad model\'); sys.exit(3)"',
                 port=18081,
             )
         ],

@@ -7,7 +7,9 @@ from switcher.runner import ServerProcess
 
 
 def test_run_loop(tmp: Path) -> None:
-    profile = Profile(name="t", args=["-c", "print('loading model'); print('listening')"], port=1)
+    profile = Profile(
+        name="t", command='-c "print(\'loading model\'); print(\'listening\')"', port=1
+    )
     build = Build(name="fake", path=sys.executable, binary="python")
     server = ServerProcess(build, profile)
     server.start()

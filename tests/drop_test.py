@@ -13,14 +13,13 @@ from switcher.drop import parse_dropped_paths  # noqa: E402
 def test_parser(tmp: Path) -> None:
     model = tmp / "qwen 3.gguf"
     model.write_text("", encoding="utf-8")
-    quoted = f'"C:\\models\\{model.name}"'
+    quoted = f'"{tmp}\\{model.name}"'
     assert parse_dropped_paths(quoted)[0].name == model.name
 
-    dropped = "'D:/src/llama.cpp/build/bin'"
-    assert str(parse_dropped_paths(dropped)[0]) in (
-        "D:/src/llama.cpp/build/bin",
-        "D:\\src\\llama.cpp\\build\\bin",
-    )
+    checkout = tmp / "llama.cpp" / "build" / "bin"
+    checkout.mkdir(parents=True)
+    dropped = f"'{checkout.as_posix()}'"
+    assert parse_dropped_paths(dropped)[0] == checkout
 
     uri = model.resolve().as_uri()
     assert parse_dropped_paths(uri)[0].name == model.name
@@ -95,8 +94,8 @@ async def test_drop_model_creates_profile(tmp: Path) -> None:
         app.post_message(Paste(f'"{model}"'))
         assert await wait_for(pilot, lambda: bool(app.config.builds[0].profiles))
         profile = app.config.builds[0].profiles[0]
-        assert profile.args == ["--model", str(model)], profile.args
-    print("model drop ok:", profile.name, profile.args)
+        assert profile.command == f"--model {model}", profile.command
+    print("model drop ok:", profile.name, profile.command)
 
 
 if __name__ == "__main__":

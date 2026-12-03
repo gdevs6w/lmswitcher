@@ -254,7 +254,3 @@ def detect_info(path: str | Path, binary: str | None = None, allow_run: bool = T
         info.version, commit = _version_from_binary(binary_path, binary_dir)
         info.commit = info.commit or commit
     return info
-
-
-def detect_tags(path: str | Path, binary: str | None = None, allow_run: bool = True) -> list[str]:
-    return detect_info(path, binary, allow_run).tags()

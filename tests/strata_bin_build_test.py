@@ -1,6 +1,7 @@
-"""The real PolyStrata checkout: terminal/bin must resolve to the wrapper."""
+"""A build pointed at terminal/bin must resolve to the wrapper above it."""
 
 import asyncio
+import tempfile
 from pathlib import Path
 
 import _isolate
@@ -20,38 +21,54 @@ from switcher.engines import (  # noqa: E402
 )
 from switcher.runner import ServerProcess  # noqa: E402
 
-REPO = Path(r"C:\Users\kostya\Downloads\PolyStrata-main")
-BIN = REPO / "terminal" / "bin"
+
+def make_checkout(root: Path) -> Path:
+    """A repository whose wrapper lives at the root, with terminal/bin below it."""
+    terminal = root / "terminal"
+    (terminal / "serve").mkdir(parents=True)
+    (terminal / "serve" / "server.py").write_text("# stub\n", encoding="utf-8")
+    scripts = terminal / ".venv" / "Scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "python.exe").write_text("", encoding="utf-8")
+    bin_dir = terminal / "bin"
+    bin_dir.mkdir()
+    # `strata` in bin/ is a shell script, never a Windows process image.
+    (bin_dir / "strata").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (bin_dir / "strata-poly.exe").write_text("", encoding="utf-8")
+    (terminal / "strata-qwen36.json").write_text('{"port": 8080}', encoding="utf-8")
+    return root
 
 
-def test_root_from_bin_dir() -> None:
-    if not BIN.is_dir():
-        print("skip: no terminal/bin")
-        return
-    assert find_project_root(BIN) == REPO, find_project_root(BIN)
-    hit = find_launcher_for(BIN, engine_spec("strata"))
+def test_root_from_bin_dir(tmp: Path) -> None:
+    repo = make_checkout(tmp / "poly")
+    bin_dir = repo / "terminal" / "bin"
+    spec = engine_spec("strata")
+    assert find_project_root(bin_dir, spec.launcher) == repo, find_project_root(
+        bin_dir, spec.launcher
+    )
+    hit = find_launcher_for(bin_dir, spec)
     assert hit is not None, "launcher not found from terminal/bin"
     script, root = hit
     print("launcher:", script)
     print("root:", root)
     assert script.name == "server.py"
-    assert root == REPO
-    configs = find_configs(BIN, engine_spec("strata"))
+    assert root == repo
+    configs = find_configs(bin_dir, spec)
     print("configs:", [c.name for c in configs])
     assert configs, "no run configs found from terminal/bin"
     # `strata` in bin/ is a shell script, never a Windows process image
-    binary = find_binary(engine_spec("strata"), str(BIN), None)
+    binary = find_binary(spec, str(bin_dir), None)
     print("engine binary:", binary)
     if binary is not None:
         assert binary.suffix.lower() == ".exe", binary
     print("root from bin ok")
 
 
-def test_command_from_bin_build() -> None:
-    if not BIN.is_dir():
-        return
-    build = Build(name="bin", path=str(BIN), binary="strata", engine="strata")
-    configs = find_configs(BIN, engine_spec("strata"))
+def test_command_from_bin_build(tmp: Path) -> None:
+    repo = make_checkout(tmp / "poly")
+    bin_dir = repo / "terminal" / "bin"
+    build = Build(name="bin", path=str(bin_dir), binary="strata", engine="strata")
+    configs = find_configs(bin_dir, engine_spec("strata"))
     profile = Profile(name="p", config=str(configs[0]), port=8080)
     server = ServerProcess(build, profile)
     argv = server.command()
@@ -60,14 +77,14 @@ def test_command_from_bin_build() -> None:
     assert argv[1].endswith("server.py"), argv[1]
     assert "--ready-file" in argv
     # must run from the repository root, not from terminal/bin
-    assert Path(server.workdir()) == REPO, server.workdir()
+    assert Path(server.workdir()) == repo, server.workdir()
     print("command from bin ok")
 
 
-async def test_form_from_bin_build() -> None:
-    if not BIN.is_dir():
-        return
-    build = Build(name="bin", path=str(BIN), binary="strata", engine="strata")
+async def test_form_from_bin_build(tmp: Path) -> None:
+    repo = make_checkout(tmp / "poly")
+    bin_dir = repo / "terminal" / "bin"
+    build = Build(name="bin", path=str(bin_dir), binary="strata", engine="strata")
     app = SwitcherApp()
     app.config = Config(builds=[build])
     async with app.run_test() as pilot:
@@ -83,12 +100,13 @@ async def test_form_from_bin_build() -> None:
     print("form from bin ok")
 
 
-async def main() -> None:
-    test_root_from_bin_dir()
-    test_command_from_bin_build()
-    await test_form_from_bin_build()
+async def main(tmp: Path) -> None:
+    test_root_from_bin_dir(tmp / "a")
+    test_command_from_bin_build(tmp / "b")
+    await test_form_from_bin_build(tmp / "c")
 
 
 if __name__ == "__main__":
-    asyncio.run(asyncio.wait_for(main(), timeout=60))
+    with tempfile.TemporaryDirectory() as d:
+        asyncio.run(asyncio.wait_for(main(Path(d)), timeout=60))
     print("all ok")

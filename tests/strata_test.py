@@ -12,12 +12,13 @@ from switcher.discovery import discover_with  # noqa: E402
 from switcher.engines import (  # noqa: E402
     detect_engine,
     engine_spec,
+    find_launcher,
     load_engine,
     load_seed,
 )
 from switcher.flags import parse_help  # noqa: E402
-from switcher.runner import ServerProcess, plan  # noqa: E402
-from switcher.spec import build_argv, check, errors  # noqa: E402
+from switcher.runner import ServerProcess, build_argv, plan  # noqa: E402
+from switcher.spec import check, errors  # noqa: E402
 
 STRATA_HELP = """usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])
 
@@ -96,8 +97,8 @@ def test_strata_engine_specs(tmp: Path) -> None:
     engine = load_engine(engine_spec("strata"), str(d), "strata-poly.exe")
     assert engine is not None
     assert engine.family == "strata"
-    assert engine.needs_host_port is False
-    assert engine.server_flag == "serve"
+    assert engine.wrapper_command, "strata declares a wrapper template"
+    assert find_launcher(engine) is None, "no wrapper script in this build"
     assert engine.supports("max-context")
     assert not engine.supports("ctx-size")
     print("strata engine ok:", engine.source, engine.version)
@@ -120,11 +121,11 @@ def test_strata_command_has_serve_not_port(tmp: Path) -> None:
     profile = Profile(
         name="p",
         port=8080,
-        flags={"model": "C:/m/a.gguf", "max-context": 16384, "vram-pool": True},
+        command=f"--model {tmp / 'a.gguf'} --max-context 16384 --vram-pool",
     )
     engine, spec = plan(build, profile)
     assert engine is not None and engine.family == "strata"
-    argv = build_argv(engine, spec)
+    argv = build_argv(engine, spec, profile)
     print("strata argv:", argv)
     assert "--serve" in argv, argv
     assert "--port" not in argv and "--host" not in argv, argv
@@ -137,7 +138,7 @@ def test_strata_command_has_serve_not_port(tmp: Path) -> None:
 def test_llama_flag_rejected_for_strata(tmp: Path) -> None:
     d = make_strata_dir(tmp)
     build = Build(name="poly", path=str(d), binary="strata-poly.exe", engine="strata")
-    profile = Profile(name="bad", flags={"gpu-layers": 99})
+    profile = Profile(name="bad", command="--gpu-layers 99")
     server = ServerProcess(build, profile)
     try:
         server.command()
@@ -148,19 +149,19 @@ def test_llama_flag_rejected_for_strata(tmp: Path) -> None:
     raise AssertionError("strata should reject llama.cpp-only flags")
 
 
-def test_engine_selection() -> None:
-    assert detect_engine("C:/x/strata-poly-win").family == "strata"
-    assert detect_engine("C:/x/llama.cpp/build").family == "llama.cpp"
-    assert detect_engine("C:/x/whatever") is None
+def test_engine_selection(tmp: Path) -> None:
+    assert detect_engine(str(tmp / "strata-poly-win")).family == "strata"
+    assert detect_engine(str(tmp / "llama.cpp" / "build")).family == "llama.cpp"
+    assert detect_engine(str(tmp / "whatever")) is None
     print("engine selection ok")
 
 
 if __name__ == "__main__":
     test_parse_strata_help()
     test_strata_seed_has_no_llama_flags()
-    test_engine_selection()
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
+        test_engine_selection(tmp / "sel")
         test_discover_strata(tmp / "a")
         test_detect_engine_from_path(tmp / "a2")
         test_build_json_version(tmp / "b")

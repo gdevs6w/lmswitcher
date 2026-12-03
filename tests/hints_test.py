@@ -30,23 +30,23 @@ async def test_args_hint_matches_engine(tmp: Path) -> None:
         await pilot.pause()
 
         llama = await open_profile_form(app, pilot, "llama.cpp")
-        hint = str(llama.query_one("#args", Input).placeholder)
-        print("llama args hint:", hint)
+        hint = str(llama.query_one("#command", Input).placeholder)
+        print("llama command hint:", hint)
         assert "-ngl" in hint, hint
         assert llama.query("#port"), "llama.cpp should show a port field"
         llama._close(None)
         await pilot.pause()
 
         strata = await open_profile_form(app, pilot, "strata")
-        hint = str(strata.query_one("#args", Input).placeholder)
-        print("strata args hint:", hint)
+        hint = str(strata.query_one("#command", Input).placeholder)
+        print("strata command hint:", hint)
         # strata starts through its wrapper with a run config, so the field is
-        # for extra wrapper arguments, not engine flags.
+        # for extra wrapper arguments, not llama.cpp flags.
         assert "-ngl" not in hint, hint
-        assert "--engine" in hint or "extra arguments" in hint, hint
+        assert "--max-context" in hint or "--model" in hint, hint
         assert strata.query("#port"), "the wrapper takes --port"
         strata._close(None)
-    print("args hint per engine ok")
+    print("command hint per engine ok")
 
 
 async def test_auto_engine_hint(tmp: Path) -> None:
@@ -55,7 +55,7 @@ async def test_auto_engine_hint(tmp: Path) -> None:
     async with app.run_test() as pilot:
         await pilot.pause()
         form = await open_profile_form(app, pilot, "auto")
-        hint = str(form.query_one("#args", Input).placeholder)
+        hint = str(form.query_one("#command", Input).placeholder)
         print("auto hint:", hint)
         assert hint, "auto must still show some hint"
         form._close(None)
@@ -88,8 +88,8 @@ async def test_strata_profile_without_wrapper(tmp: Path) -> None:
             await asyncio.sleep(0.02)
     assert captured and captured[0] is not None, "profile not created"
     profile = captured[0]
-    print("strata profile:", profile.args, "port:", profile.port)
-    assert "--model" in profile.args, profile.args
+    print("strata profile:", profile.command, "port:", profile.port)
+    assert "--model" in profile.command, profile.command
     print("strata profile ok")
 
 

@@ -17,21 +17,29 @@ binaries = ["fak-engine"]
 seed = "llama"
 markers = ["ctx-size"]
 path_markers = ["fak"]
-needs_host_port = true
-server_flag = ""
+command = "{binary} {args}"
 version_files = ["--version"]
 health_path = "/v1/health"
 process_names = ["fak-engine"]
+command_hint = "-c 4096"
 """
 
 
 def test_builtin_are_data() -> None:
     from switcher.engines import all_engines
 
-    families = [spec.family for spec in all_engines()]
-    print("builtin families:", families)
+    families = {spec.family: spec for spec in all_engines()}
+    print("builtin families:", sorted(families))
     assert "llama.cpp" in families
     assert "strata" in families
+    # How an engine starts is data, not a boolean in code.
+    assert families["llama.cpp"].command == "{binary} {args}"
+    assert families["llama.cpp"].log_flag == "log-file"
+    assert families["strata"].wrapper_command, "strata starts through its wrapper"
+    assert families["strata"].needs_config
+    assert not families["strata"].takes_engine_args
+    assert families["strata"].health == "ready-file"
+    assert "parallel" in families["strata"].wrapper_flags
     print("builtin ok")
 
 
@@ -60,7 +68,7 @@ def test_user_engine_added(tmp: Path) -> None:
     assert spec.binaries == ("fak-engine",)
     assert spec.health_path == "/v1/health"
     assert ("fakengine", "fakengine") in engine_choices()
-    assert detect_engine("C:/x/fak-build").family == "fakengine"
+    assert detect_engine(str(tmp / "fak-build")).family == "fakengine"
     assert "fak-engine" in process_names()
     print("user engine ok")
 
@@ -79,8 +87,7 @@ binaries = ["llama-server"]
 seed = "llama"
 markers = ["ctx-size"]
 path_markers = ["llama"]
-needs_host_port = true
-server_flag = ""
+command = "{binary} {args}"
 version_files = ["--version"]
 process_names = ["llama-server"]
 """,
@@ -94,12 +101,53 @@ process_names = ["llama-server"]
     (user_config / "engines.toml").unlink()
 
 
+def test_bad_placeholder_is_rejected(tmp: Path) -> None:
+    from switcher.engines import reload_engines
+
+    user_config.mkdir(parents=True, exist_ok=True)
+    (user_config / "engines.toml").write_text(
+        USER_TOML.replace("{binary} {args}", "{binary} {typo}"), encoding="utf-8"
+    )
+    try:
+        reload_engines()
+    except RuntimeError as exc:
+        print("rejected:", exc)
+        assert "typo" in str(exc)
+    else:
+        raise AssertionError("an unknown placeholder must be rejected at load time")
+    finally:
+        (user_config / "engines.toml").unlink()
+    print("bad placeholder ok")
+
+
+def test_bad_health_is_rejected(tmp: Path) -> None:
+    from switcher.engines import reload_engines
+
+    user_config.mkdir(parents=True, exist_ok=True)
+    (user_config / "engines.toml").write_text(
+        USER_TOML.replace(
+            'command = "{binary} {args}"',
+            'command = "{binary} {args}"\nhealth = "magic"',
+        ),
+        encoding="utf-8",
+    )
+    try:
+        reload_engines()
+    except RuntimeError as exc:
+        print("rejected:", exc)
+        assert "health" in str(exc)
+    else:
+        raise AssertionError("an unknown health mode must be rejected at load time")
+    finally:
+        (user_config / "engines.toml").unlink()
+    print("bad health ok")
+
+
 def test_user_engine_drives_command(tmp: Path) -> None:
     """A pure-data engine end to end: lookup, flags, version, argv."""
     from switcher.config import Build, Profile
     from switcher.engines import reload_engines
-    from switcher.runner import ServerProcess, plan
-    from switcher.spec import build_argv
+    from switcher.runner import ServerProcess, build_argv, plan
 
     launch = tmp / "fak-build"
     launch.mkdir(parents=True)
@@ -110,14 +158,15 @@ def test_user_engine_drives_command(tmp: Path) -> None:
     reload_engines()
 
     build = Build(name="fak", path=str(launch), binary="fak-engine.exe")
-    profile = Profile(name="p", port=9000, flags={"model": "m.gguf", "ctx-size": 4096})
+    profile = Profile(name="p", port=9000, command="--model m.gguf --ctx-size 4096")
     engine, spec = plan(build, profile)
     assert engine is not None and engine.family == "fakengine", engine
-    argv = build_argv(engine, spec)
+    argv = build_argv(engine, spec, profile)
     print("fak argv:", argv)
     assert argv[0].endswith("fak-engine.exe")
     assert "--ctx-size" in argv and "4096" in argv
-    assert "--port" in argv and "9000" in argv
+    # the profile's port is applied to an engine whose seed knows --port
+    assert argv[argv.index("--port") + 1] == "9000", argv
     _, problems = ServerProcess(build, profile).preview()
     assert problems == [], problems
     print("user engine command ok")
@@ -130,5 +179,7 @@ if __name__ == "__main__":
         tmp = Path(d)
         test_user_engine_added(tmp / "a")
         test_user_engine_overrides(tmp / "b")
-        test_user_engine_drives_command(tmp / "c")
+        test_bad_placeholder_is_rejected(tmp / "c")
+        test_bad_health_is_rejected(tmp / "c2")
+        test_user_engine_drives_command(tmp / "d")
     print("all ok")

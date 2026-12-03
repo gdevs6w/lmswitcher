@@ -1,4 +1,5 @@
 import asyncio
+import tempfile
 from pathlib import Path
 
 import _isolate
@@ -9,18 +10,23 @@ from textual.widgets import Input, Select  # noqa: E402
 
 from switcher.app import BuildForm, SwitcherApp  # noqa: E402
 
-REAL = r"C:\Users\kostya\Downloads\PolyStrata-data\strata-poly-windows-x64-be429311cde9fc84"
+
+def make_release(root: Path) -> Path:
+    """A prebuilt strata release folder: engine binaries, no wrapper script."""
+    root.mkdir(parents=True)
+    (root / "strata-poly.exe").write_text("", encoding="utf-8")
+    (root / "strata-vision.exe").write_text("", encoding="utf-8")
+    (root / "BUILD.json").write_text('{"version": "0.1.66"}', encoding="utf-8")
+    return root
 
 
-async def main() -> None:
-    if not Path(REAL).is_dir():
-        print("skip: no real build")
-        return
+async def main(tmp: Path) -> None:
+    real = make_release(tmp / "strata-poly-windows-x64")
     app = SwitcherApp()
     captured: list[object] = []
     async with app.run_test() as pilot:
         await pilot.pause()
-        app.push_screen(BuildForm(REAL), captured.append)
+        app.push_screen(BuildForm(str(real)), captured.append)
         await pilot.pause()
         form = app.screen
         assert isinstance(form, BuildForm)
@@ -43,5 +49,6 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(asyncio.wait_for(main(), timeout=60))
+    with tempfile.TemporaryDirectory() as d:
+        asyncio.run(asyncio.wait_for(main(Path(d)), timeout=60))
     print("all ok")

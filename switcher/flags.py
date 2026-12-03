@@ -1,11 +1,11 @@
 """Declarative flag specifications.
 
 A `FlagSpec` describes a single command-line flag: its canonical long name,
-aliases, how its value should be rendered and what type it holds. Specs come
-from two places:
+aliases, whether it takes a value and what type it holds. Specs come from two
+places:
 
 * a static seed (`SEED_SPECS`) covering the flags llama.cpp has had for a long
-  time -- used as rendering metadata and as a fallback when `--help` is
+  time -- used as metadata for validation and as a fallback when `--help` is
   unavailable;
 * `parse_help()` -- the authoritative list for one concrete binary, which is
   how different engines/forks/versions are handled without code changes.
@@ -14,7 +14,7 @@ from two places:
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 Kind = Literal["bool", "value"]
@@ -30,9 +30,8 @@ class FlagSpec:
     default: object = None
     optional_value: bool = False
     help: str = ""
-
-    def forms(self) -> tuple[str, ...]:
-        return ("--" + self.name, *self.aliases)
+    #: The whole `--help` line, kept for the info box when parsing is unsure.
+    raw_help: str = ""
 
 
 def normalize(name: str) -> str:
@@ -44,6 +43,11 @@ _OPTION_RE = re.compile(r"^-{1,2}[A-Za-z0-9][\w.-]*$")
 _PLACEHOLDER_RE = re.compile(r"^[A-Za-z][\w,.<>|/-]*$")
 _BRACKET_RE = re.compile(r"^\[[^\]]*\]$")
 _COLUMN_SPLIT_RE = re.compile(r"\s{2,}")
+
+
+def _is_option(token: str) -> bool:
+    """`--flag`, `--flag=value`, `-c,` are options; descriptions are not."""
+    return bool(_OPTION_RE.match(token.rstrip(",").partition("=")[0]))
 
 # Parsing heuristics, not engine data: `--help` only gives a placeholder name.
 _INT_PLACEHOLDERS = {"N", "SIZE", "COUNT", "NUM", "MAX", "MIN", "LEVEL", "PORT", "SEED", "K", "ID"}
@@ -76,7 +80,7 @@ def _classify(head: list[str]) -> tuple[list[str], list[str], list[str], list[st
         if _BRACKET_RE.match(token):
             brackets.append(token[1:-1])
             continue
-        if _OPTION_RE.match(token):
+        if _is_option(token):
             option, sep, value = token.partition("=")
             target = longs if option.startswith("--") else shorts
             target.append(option)
@@ -151,7 +155,7 @@ def _split_grouped_flags(tokens: list[str]) -> list[list[str]]:
     head: list[str] = []
     has_value = False
     for token in tokens:
-        is_option = bool(_OPTION_RE.match(token.rstrip(",")))
+        is_option = _is_option(token.rstrip(","))
         if is_option and head and has_value:
             groups.append(head)
             head, has_value = [], False
@@ -163,28 +167,75 @@ def _split_grouped_flags(tokens: list[str]) -> list[list[str]]:
     return groups
 
 
-def parse_help(text: str) -> dict[str, FlagSpec]:
+def parse_help(text: str, pattern: str | None = None) -> dict[str, FlagSpec]:
     """Parse `--help` output into specs keyed by canonical name.
 
     Handles both llama.cpp (one flag per line) and strata (several flags per
-    line, mixed placeholders) layouts.
+    line, mixed placeholders) layouts. A family may override the column split
+    with `help_regex`, which must expose named groups `flags` and `desc`.
+
+    Descriptions that wrap onto following indented lines are folded back in, so
+    the info box can show the whole text rather than its first line.
     """
+    compiled = re.compile(pattern) if pattern else None
     specs: dict[str, FlagSpec] = {}
+    #: Specs created by the last flag line; a wrapped description continues them.
+    last: list[str] = []
+
+    def add(raw_line: str, head_parts: list[list[str]], description: str) -> None:
+        nonlocal last
+        last = []
+        for head_part in head_parts:
+            spec = _build_spec(head_part, description)
+            if spec is not None and spec.name not in specs:
+                specs[spec.name] = replace(spec, raw_help=raw_line)
+                last.append(spec.name)
+
     for raw in text.splitlines():
         stripped = raw.strip()
+        if not stripped:
+            last = []
+            continue
         if not stripped.startswith("-"):
+            # Indented continuation of the previous description.
+            if last:
+                for name in last:
+                    spec = specs[name]
+                    text_so_far = f"{spec.help} {stripped}".strip()
+                    specs[name] = replace(
+                        spec, help=text_so_far, raw_help=spec.raw_help + "\n" + raw.strip()
+                    )
+            continue
+        if compiled is not None:
+            match = compiled.match(stripped)
+            if match is None:
+                last = []
+                continue
+            groups = match.groupdict()
+            head = groups.get("flags") or ""
+            description = (groups.get("desc") or "").strip()
+            add(stripped, _split_grouped_flags(head.split()), description)
             continue
         parts = _split_columns(stripped)
         # A flag is only defined when its column starts with the option itself.
         # Description continuations are indented and may mention `--flag 0 ...`
         # in prose; those must not redefine an already parsed flag.
-        if not parts or not _OPTION_RE.match(parts[0].split()[0].rstrip(",")):
+        if not parts or not _is_option(parts[0].split()[0]):
+            last = []
             continue
-        description = " ".join(parts[1:])
-        for head in _split_grouped_flags(parts[0].split()):
-            spec = _build_spec(head, description)
-            if spec is not None and spec.name not in specs:
-                specs[spec.name] = spec
+        # llama.cpp sometimes splits one flag across columns:
+        #   `-c,    --ctx-size N    size of the prompt context`
+        # Keep merging columns while they still start with an option.
+        head = parts[0]
+        index = 1
+        while index < len(parts):
+            token = parts[index].split()[0] if parts[index].split() else ""
+            if not _is_option(token):
+                break
+            head += " " + parts[index]
+            index += 1
+        description = " ".join(parts[index:])
+        add(stripped, _split_grouped_flags(head.split()), description)
     return specs
 
 
@@ -211,5 +262,6 @@ def merge_specs(base: dict[str, FlagSpec], override: dict[str, FlagSpec]) -> dic
             default=known.default,
             optional_value=known.optional_value or parsed.optional_value,
             help=parsed.help or known.help,
+            raw_help=parsed.raw_help or known.raw_help,
         )
     return merged

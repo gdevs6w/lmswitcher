@@ -51,10 +51,11 @@ def test_scan_multiple(tmp: Path) -> None:
 
 def test_config_model_dirs(tmp: Path) -> None:
     path = tmp / "c.toml"
-    cfg = Config(builds=[], model_dirs=["C:/models", "D:/gguf"])
+    dirs = [str(tmp / "models"), str(tmp / "gguf")]
+    cfg = Config(builds=[], model_dirs=dirs)
     save_config(cfg, path)
     loaded = load_config(path)
-    assert loaded.model_dirs == ["C:/models", "D:/gguf"], loaded.model_dirs
+    assert loaded.model_dirs == dirs, loaded.model_dirs
     print("config ok")
 
 
@@ -117,7 +118,7 @@ async def test_profile_form_select(tmp: Path) -> None:
     from switcher.app import SwitcherApp
     from switcher.models import ModelFile
 
-    models = [ModelFile(path="C:/m/a.gguf", root="C:/m", rel="a.gguf", size=10)]
+    models = [ModelFile(path=str(tmp / "a.gguf"), root=str(tmp), rel="a.gguf", size=10)]
     app = SwitcherApp()
     app.config = Config()
     captured: list[object] = []
@@ -129,7 +130,7 @@ async def test_profile_form_select(tmp: Path) -> None:
         assert isinstance(form, ProfileForm), form
         form.query_one("#name").value = "test"
         select = form.query_one("#model", Select)
-        select.value = "C:/m/a.gguf"
+        select.value = str(tmp / "a.gguf")
         await pilot.pause()
         form._submit()
         for _ in range(100):
@@ -138,7 +139,7 @@ async def test_profile_form_select(tmp: Path) -> None:
             await asyncio.sleep(0.03)
     assert captured and captured[0] is not None
     profile = captured[0]
-    assert profile.args[:2] == ["--model", "C:/m/a.gguf"], profile.args
+    assert profile.command.startswith(f"--model {tmp / 'a.gguf'}"), profile.command
     assert profile.name == "test"
     print("profile form select ok")
 

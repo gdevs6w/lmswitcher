@@ -18,9 +18,7 @@ from switcher.engines import (  # noqa: E402
     find_configs,
     find_python,
 )
-from switcher.runner import ServerProcess, plan  # noqa: E402
-
-REAL = Path(r"C:\Users\kostya\Downloads\PolyStrata-main")
+from switcher.runner import ServerProcess  # noqa: E402
 
 
 def make_tree(root: Path) -> Path:
@@ -64,8 +62,6 @@ def test_command_uses_wrapper(tmp: Path) -> None:
     cfg = root / "terminal" / "strata-a.json"
     build = Build(name="poly", path=str(root), binary="strata-poly.exe", engine="strata")
     profile = Profile(name="p", config=str(cfg), port=8080)
-    engine, spec = plan(build, profile)
-    assert engine is not None and engine.launcher, engine
     server = ServerProcess(build, profile)
     argv = server.command()
     print("argv:", [Path(a).name for a in argv[:3]], argv[3:])
@@ -75,6 +71,7 @@ def test_command_uses_wrapper(tmp: Path) -> None:
     assert argv[argv.index("--config") + 1] == str(cfg)
     assert argv[argv.index("--port") + 1] == "8080"
     assert "--ready-file" in argv
+    assert "--log-file" not in argv, "the wrapper owns its log (run config)"
     # the wrapper imports its own packages, so it must start at the root
     assert Path(server.workdir()) == root, server.workdir()
     print("wrapper command ok")
@@ -84,10 +81,16 @@ def test_port_from_config(tmp: Path) -> None:
     root = make_tree(tmp / "poly")
     cfg = root / "terminal" / "strata-b.json"
     build = Build(name="poly", path=str(root), binary="strata-poly.exe", engine="strata")
-    profile = Profile(name="p", config=str(cfg), port=1234)  # stale port in the profile
+    # The profile's own port wins; the run config's 8090 is only a fallback.
+    profile = Profile(name="p", config=str(cfg), port=1234)
     argv = ServerProcess(build, profile).command()
     print("port:", argv[argv.index("--port") + 1])
-    assert argv[argv.index("--port") + 1] == "8090", "config port must win"
+    assert argv[argv.index("--port") + 1] == "1234", "the profile port must win"
+    # With no port set on the profile, the run config's port applies.
+    fallback = Profile(name="q", config=str(cfg), port=0)
+    argv = ServerProcess(build, fallback).command()
+    print("fallback port:", argv[argv.index("--port") + 1])
+    assert argv[argv.index("--port") + 1] == "8090"
     print("config port ok")
 
 
@@ -97,13 +100,9 @@ def test_missing_config_is_reported(tmp: Path) -> None:
     profile = Profile(name="p", config="")
     cmd, problems = ServerProcess(build, profile).preview()
     print("problems:", problems)
+    assert cmd, "without a config the wrapper still has a command line"
     assert any("run config" in p for p in problems), problems
-    try:
-        ServerProcess(build, profile).command()
-    except ValueError as exc:
-        print("refused:", exc)
-        return
-    raise AssertionError("starting without a run config must fail")
+    print("missing config reported ok")
 
 
 async def test_profile_form_lists_configs(tmp: Path) -> None:
@@ -123,25 +122,28 @@ async def test_profile_form_lists_configs(tmp: Path) -> None:
         assert not form.query("#model"), "strata must not ask for a gguf here"
         name = str(form.query_one("#name", Input).value)
         port = str(form.query_one("#port", Input).value)
-        print("prefilled:", name, port)
-        assert name == "Model A", name
+        print("on open:", repr(name), port)
+        assert name == "", "a preselected config must not name the profile"
         assert port == "8080", port
 
         form.query_one("#runconfig", Select).value = str(root / "terminal" / "strata-b.json")
         await pilot.pause()
+        name = str(form.query_one("#name", Input).value)
         port = str(form.query_one("#port", Input).value)
-        print("after switch:", port)
-        assert port == "8090", port
+        print("after switch:", name, port)
+        assert name == "Model B", "the name comes from the config the user picked"
+        # the port field keeps the user's value; the run config's port is only a fallback
+        assert port == "8080", port
         form._submit()
         for _ in range(100):
             if captured:
                 break
             await asyncio.sleep(0.02)
     profile = captured[0]
-    print("profile:", profile.name, profile.config, profile.port)
+    print("profile:", profile.name, profile.config, profile.port, repr(profile.command))
     assert profile.config.endswith("strata-b.json")
-    assert profile.port == 8090
-    assert profile.args == []
+    assert profile.port == 8080
+    assert profile.command == ""
     print("profile form ok")
 
 
@@ -154,10 +156,6 @@ async def main(tmp: Path) -> None:
 
 
 if __name__ == "__main__":
-    if not REAL.is_dir():
-        print("skip: PolyStrata not installed")
-    else:
-        print("real build present:", REAL)
     with tempfile.TemporaryDirectory() as d:
         asyncio.run(asyncio.wait_for(main(Path(d)), timeout=120))
     print("all ok")

@@ -10,13 +10,21 @@
 #   seed            name of a [seeds.*] table: fallback flags + rendering metadata
 #   markers         flags whose presence in --help proves this is the engine
 #   path_markers    substrings in the install path that identify the engine
-#   needs_host_port true  -> inject --port/--host
-#                   false -> inject `server_flag` instead (no port concept)
-#   server_flag     flag that turns on server mode ("" = server is the default)
-#   version_files   where to read the version: files in the build dir, or "--version"
+#   command         how a plain engine starts ({binary} {args})
+#   wrapper_command how a wrapper engine starts ({python} {launcher} ...)
+#   launcher        wrapper-script path pattern ({root}/...)
+#   config_glob     run configs the user can pick ({root}/...-*.json)
+#   log_flag        flag that redirects output to a file (the starter fills it)
+#   log_config_key  run-config key that names the log file (wrapper engines)
+#   needs_config    true -> the engine cannot start without a run config file
+#   takes_engine_args true -> the wrapper passes `{args}` to the engine
+#   wrapper_flags   flags the wrapper itself parses (stay on its command line)
+#   health          "http" (health_path), "ready-file", or "none"
 #   health_path     HTTP path for the ready check
+#   help_regex      optional per-line regex for --help: groups `flags` and `desc`
+#   version_files   where to read the version: files in the build dir, or "--version"
 #   process_names   process names (without extension) for the process scanner
-#   args_hint       example arguments shown in the profile form
+#   command_hint    example arguments shown in the profile form
 #   port_hint       default port shown in the profile form ("" = no port field)
 
 # --------------------------------------------------------------------------- #
@@ -25,6 +33,9 @@
 
 [seeds.llama.model]
 aliases = ["-m"]
+type = "path"
+
+[seeds.llama.log-file]
 type = "path"
 
 [seeds.llama.ctx-size]
@@ -172,33 +183,13 @@ binaries = ["llama-server", "server"]
 seed = "llama"
 markers = ["ctx-size", "gpu-layers", "n-gpu-layers", "flash-attn"]
 path_markers = ["llama"]
-needs_host_port = true
-server_flag = ""
+command = "{binary} {args}"
+log_flag = "log-file"
 version_files = ["build-info.cpp", "CMakeCache.txt", "--version"]
 health_path = "/health"
 process_names = ["llama-server", "server", "llama-cli"]
-args_hint = "-c 8192 -ngl 99 --jinja"
+command_hint = "--model D:/models/qwen3.gguf -c 8192 -ngl 99 --jinja"
 port_hint = "8080"
-
-# Named bundles a profile can opt into; profile flags override them.
-[presets.llama.fast]
-flash-attn = true
-batch-size = 4096
-ubatch-size = 1024
-
-[presets.llama.quality]
-flash-attn = true
-batch-size = 512
-ubatch-size = 128
-
-[presets.llama.cpu]
-flash-attn = false
-gpu-layers = 0
-
-[presets.llama.long-context]
-flash-attn = true
-cache-type-k = "q8_0"
-cache-type-v = "q8_0"
 
 # --------------------------------------------------------------------------- #
 # strata -- a different CLI, not just different flags
@@ -404,15 +395,59 @@ binaries = ["strata-poly", "strata", "strata-server", "llama-server"]
 seed = "strata"
 markers = ["max-context", "serve", "vram-pool"]
 path_markers = ["strata", "poly"]
-# The HTTP server is the Python wrapper, not the engine binary: the engine only
-# speaks stdin/stdout. `python serve/server.py --engine strata --config X.json`
-# is what the project's own run-*.bat files start.
+# Without the wrapper the engine talks stdin/stdout; give it a server of its own.
+command = "{binary} --serve {args}"
+# The HTTP server is the Python wrapper, not the engine binary. `python
+# terminal/serve/server.py --engine strata --config X.json` is what the
+# project's own run-*.bat files start.
+wrapper_command = "{python} {launcher} --engine strata --config {config} --port {port} --ready-file {ready}"
 launcher = "{root}/terminal/serve/server.py"
 config_glob = "{root}/terminal/strata-*.json"
-needs_host_port = false
-server_flag = "serve"
+log_config_key = "log"
+needs_config = true
+takes_engine_args = false
+# The wrapper parses these itself; engine options go to the run config.
+wrapper_flags = [
+    "api-key",
+    "api-monitor",
+    "batch-groups",
+    "batch-telemetry",
+    "before-load",
+    "cache-dir",
+    "config",
+    "engine",
+    "fit-max-tokens",
+    "gpu",
+    "host",
+    "idle-unload",
+    "lazy",
+    "max-queue",
+    "mcp-config",
+    "min-free-vram-mib",
+    "no-api-key",
+    "no-fit-max-tokens",
+    "offline",
+    "open",
+    "parallel",
+    "pin-cache-mib",
+    "pin-dir",
+    "port",
+    "queue-timeout",
+    "ready-file",
+    "replicas",
+    "script",
+    "script-cycle",
+    "script-delay",
+    "shutdown-timeout",
+    "slot-save-path",
+    "split-serve",
+    "strict-model",
+    "switch-on-request",
+    "tokenizer",
+]
 version_files = ["BUILD.json", "--version"]
+health = "ready-file"
 health_path = "/health"
 process_names = ["strata-poly", "strata", "strata-server"]
-args_hint = "--engine strata --config strata-<model>.json"
+command_hint = "--model D:/models/qwen3.gguf --max-context 16384"
 port_hint = "8080"

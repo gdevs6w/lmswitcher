@@ -1,15 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-import json
+import contextlib
 import os
 import queue
-import shlex
+import re
 import subprocess
 import sys
 import tempfile
 import threading
-import urllib.request
 from pathlib import Path
 
 from .config import Build, Profile
@@ -25,10 +24,20 @@ from .engines import (
     find_project_root,
     find_python,
     load_engine_cached,
-    uses_config,
     workdir_for,
 )
-from .spec import LaunchSpec, build_argv, check, errors, resolve
+from .processes import check_engine_health, ready_file_path
+from .spec import (
+    LaunchSpec,
+    check,
+    errors,
+    iter_flags,
+    join_command,
+    render_template,
+    resolve,
+    split_command,
+)
+from .wrapper import engine_flags
 
 
 def resolve_engine_spec(build: Build, explicit_ok: bool = False):
@@ -57,29 +66,196 @@ def engine_for(build: Build) -> Engine | None:
     return load_engine_cached(spec, build.path, build.binary, explicit)
 
 
-def _profile_flag_dict(profile: Profile) -> dict[str, object]:
-    """Convert the legacy `args` list into named flags when no dict is set."""
-    if profile.flags:
-        return dict(profile.flags)
-    flags: dict[str, object] = {}
-    argv = list(profile.args)
-    index = 0
-    while index < len(argv):
-        token = argv[index]
-        if token.startswith("-"):
-            name = token.lstrip("-")
-            has_next = index + 1 < len(argv) and not argv[index + 1].startswith("--")
-            if has_next and not token.startswith("--no-"):
-                flags[name] = argv[index + 1]
-                index += 2
-                continue
-            flags[name] = True
-        index += 1
-    return flags
+def _wrapper_present(engine: Engine) -> bool:
+    return bool(engine.wrapper_command) and find_launcher(engine) is not None
+
+
+def _needs_config(engine: Engine) -> bool:
+    return _wrapper_present(engine) and engine.needs_config
+
+
+def _takes_engine_args(engine: Engine) -> bool:
+    """Does the wrapper template pass `{args}` on to the engine?"""
+    return _wrapper_present(engine) and engine.takes_engine_args
+
+
+def plan(build: Build, profile: Profile) -> tuple[Engine | None, LaunchSpec]:
+    """The profile's own command; the port is applied where the argv is built."""
+    engine = engine_for(build)
+    spec = resolve(
+        split_command(profile.command),
+        env={**build.env, **profile.env},
+        engine=engine,
+    )
+    return engine, spec
+
+
+def engine_flag_problems(engine: Engine, spec: LaunchSpec, profile: Profile) -> list[str]:
+    """Warn when a wrapper cannot receive the engine flags the profile asks for.
+
+    The strata wrapper parses its own command line strictly and starts the
+    engine from its run config, so `--max-context` passed to it is an
+    "unrecognized arguments" error, not an engine option.
+    """
+    if not _wrapper_present(engine) or _takes_engine_args(engine):
+        return []
+    tokens = engine_flags(engine, spec.args)
+    if not tokens:
+        return []
+    flags = [flag for flag, _ in iter_flags(tokens)]
+    names = ", ".join("--" + flag for flag in flags)
+    hint = ""
+    if profile.config:
+        hint = "; add them to the run config's user_args (press w in the TUI)"
+    return [
+        f"{names}: {engine.family} starts from its run config, "
+        f"so the wrapper will not receive them{hint}"
+    ]
+
+
+def effective_port(spec: LaunchSpec, profile: Profile) -> int:
+    """Explicit `--port` in the command, else the profile's, else the run config's."""
+    if port_of(spec):
+        return port_of(spec)
+    if profile.port:
+        return profile.port
+    return config_port(Path(profile.config)) if profile.config else 0
+
+
+def _ready_file(engine: Engine, port: int, *, prepare: bool = False) -> Path | None:
+    """Where the wrapper should publish its instance record, if anywhere.
+
+    The wrapper refuses to overwrite an existing file (their ready.py preflight),
+    so a stale one from a killed run is removed first. `prepare` is false for a
+    dry preview: showing the command must not delete the live instance record.
+    """
+    if engine.root is None:
+        return None
+    path = ready_file_path(engine.family, port)
+    if not prepare:
+        return path
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)
+    except OSError:
+        return None
+    return path
+
+
+def _log_file(engine: Engine, port: int) -> Path | None:
+    """A stable file the engine writes to, so a TUI restart can reattach.
+
+    The path must not depend on the pid: the new TUI only sees the process
+    command line, and `--log-file <path>` has to lead back to the same file.
+    """
+    if not engine.log_flag:
+        return None
+    family = re.sub(r"[^A-Za-z0-9._-]+", "_", engine.family) or "engine"
+    path = Path(tempfile.gettempdir()) / "switcher" / "logs" / f"{family}-{port or 0}.log"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return path
+
+
+def _log_path_in(argv: list[str], engine: Engine) -> Path | None:
+    """The log path already present in argv, if the profile set one itself."""
+    flag = engine.log_flag
+    if not flag:
+        return None
+    name = engine.canonical(flag) or flag
+    for index, token in enumerate(argv):
+        if token == "--" + name and index + 1 < len(argv):
+            return Path(argv[index + 1])
+        if token.startswith("--" + name + "="):
+            return Path(token.split("=", 1)[1])
+    return None
+
+
+def _with_log_file(argv: list[str], engine: Engine, port: int) -> list[str]:
+    """Add the engine's own log-file flag unless the profile already has one."""
+    if _wrapper_present(engine) or _log_path_in(argv, engine) is not None:
+        return argv
+    path = _log_file(engine, port)
+    if path is None:
+        return argv
+    name = engine.canonical(engine.log_flag) or engine.log_flag
+    return [*argv, "--" + name, str(path)]
+
+
+def _auto_log_file(engine: Engine, argv: list[str], port: int) -> Path | None:
+    """The file the starter added itself, so it may be truncated before a run.
+
+    A path the user put in the profile is left alone: they may want to keep it.
+    """
+    path = _log_file(engine, port)
+    declared = _log_path_in(argv, engine)
+    if path is None or declared is None:
+        return None
+    return path if str(declared).lower() == str(path).lower() else None
+
+
+def _python_for(engine: Engine) -> Path | None:
+    if engine.root is None:
+        return None
+    project = find_project_root(engine.root, engine.launcher) or engine.root
+    return find_python(project) or find_python(engine.root)
+
+
+def build_argv(
+    engine: Engine, spec: LaunchSpec, profile: Profile, *, prepare: bool = False
+) -> list[str]:
+    """Expand the engine's command template into an argv list."""
+    wrapper = find_launcher(engine)
+    port = effective_port(spec, profile)
+    values = {
+        "binary": str(engine.binary) if engine.binary is not None else "",
+        "args": spec.args,
+        "port": port,
+        "host": "127.0.0.1",
+        "root": str(engine.root) if engine.root is not None else "",
+        "python": str(_python_for(engine) or ""),
+        "launcher": str(wrapper) if wrapper is not None else "",
+        "config": profile.config,
+        "ready": str(_ready_file(engine, port, prepare=prepare) or ""),
+    }
+    if _wrapper_present(engine):
+        argv = render_template(engine.wrapper_command, values)
+    else:
+        argv = render_template(engine.command, values)
+        if port and engine.supports("port"):
+            argv = _with_port(argv, port)
+        argv = _with_log_file(argv, engine, port)
+    return argv
+
+
+def _with_port(argv: list[str], port: int) -> list[str]:
+    """Append `--port N` unless the command already carries a port."""
+    if any(token in ("--port", "-p") or token.startswith("--port=") for token in argv):
+        return argv
+    return [*argv, "--port", str(port)]
+
+
+def port_of(spec: LaunchSpec) -> int:
+    """The `--port` in a rendered command, else 0."""
+    args = spec.args
+    for index, token in enumerate(args):
+        if token in ("--port", "-p") and index + 1 < len(args):
+            try:
+                return int(args[index + 1])
+            except ValueError:
+                return 0
+        if token.startswith("--port="):
+            try:
+                return int(token.split("=", 1)[1])
+            except ValueError:
+                return 0
+    return 0
 
 
 def _raw_argv(build: Build, profile: Profile) -> list[str] | None:
-    """For non-llama binaries: exec the binary with the profile args verbatim."""
+    """For binaries that are not a known engine: exec them with the args as-is."""
     root = Path(build.path).expanduser()
     if root.is_file():
         binary = root
@@ -91,134 +267,14 @@ def _raw_argv(build: Build, profile: Profile) -> list[str] | None:
             binary = candidate.parent / (build.binary + ".exe")
         else:
             return None
-    return [str(binary), *profile.args, *profile.extra_args]
-
-
-def _coerce(spec: dict[str, object], engine: Engine | None) -> dict[str, object]:
-    if engine is None:
-        return spec
-    out: dict[str, object] = {}
-    for name, value in spec.items():
-        canonical = engine.canonical(name) or name
-        fspec = engine.spec(canonical)
-        if fspec is None or not isinstance(value, str):
-            out[canonical] = value
-            continue
-        if fspec.value_type == "int":
-            try:
-                out[canonical] = int(value)
-                continue
-            except ValueError:
-                pass
-        elif fspec.value_type == "float":
-            try:
-                out[canonical] = float(value)
-                continue
-            except ValueError:
-                pass
-        out[canonical] = value
-    return out
-
-
-def plan(build: Build, profile: Profile) -> tuple[Engine | None, LaunchSpec]:
-    engine = engine_for(build)
-    flags = _coerce(_profile_flag_dict(profile), engine)
-    spec = resolve(
-        profile_flags=flags,
-        env={**build.env, **profile.env},
-        extra_args=profile.extra_args,
-        engine=engine,
-    )
-    if engine is not None and uses_config(engine):
-        # Wrapper script engines (strata) take a run config, not engine flags.
-        # The config carries the model, context and every tuned argument.
-        if profile.config and "config" not in spec.flags:
-            spec.flags["config"] = profile.config
-        if "engine" not in spec.flags:
-            spec.flags["engine"] = engine.family
-        port = config_port(Path(profile.config)) if profile.config else None
-        spec.flags["port"] = port or profile.port
-        return engine, spec
-    if engine is not None:
-        if engine.needs_host_port:
-            if "port" not in spec.flags and profile.port:
-                spec.flags["port"] = profile.port
-            if "host" not in spec.flags:
-                spec.flags["host"] = "127.0.0.1"
-        elif (
-            engine.server_flag
-            and engine.supports(engine.server_flag)
-            and engine.server_flag not in spec.flags
-        ):
-            spec.flags[engine.server_flag] = True
-    return engine, spec
-
-
-def launcher_argv(engine: Engine, spec: LaunchSpec) -> list[str] | None:
-    """argv for a wrapper-script engine (strata's serve/server.py), or None."""
-    script = find_launcher(engine)
-    if script is None or engine.root is None:
-        return None
-    project = find_project_root(engine.root) or engine.root
-    python = find_python(project) or find_python(engine.root)
-    if python is None:
-        return None
-    argv = [str(python), str(script), "--engine", str(spec.flags.get("engine", engine.family))]
-    if spec.flags.get("config"):
-        argv += ["--config", str(spec.flags["config"])]
-    if spec.flags.get("port"):
-        argv += ["--port", str(spec.flags["port"])]
-    # The wrapper writes this file once the API is bound, which is the only
-    # reliable "it is up" signal (their ready.py documents the format).
-    ready = ready_file_path(engine, spec)
-    if ready is not None:
-        argv += ["--ready-file", str(ready)]
-    return [*argv, *spec.extra_args]
+    return [str(binary), *split_command(profile.command)]
 
 
 def project_root(engine: Engine | None) -> Path | None:
     """The directory a wrapper engine must start in (its imports live there)."""
-    if engine is None or not uses_config(engine) or engine.root is None:
+    if engine is None or engine.root is None or find_launcher(engine) is None:
         return None
-    return find_project_root(engine.root) or engine.root
-
-
-def ready_file_path(engine: Engine, spec: LaunchSpec) -> Path | None:
-    """Where the wrapper should publish its instance record, if anywhere.
-
-    The wrapper refuses to overwrite an existing file (their ready.py preflight),
-    so a stale one from a killed run is removed first.
-    """
-    if engine.root is None:
-        return None
-    port = spec.flags.get("port") or "0"
-    path = Path(tempfile.gettempdir()) / "switcher" / f"{engine.family}-{port}.ready.json"
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.unlink(missing_ok=True)
-    except OSError:
-        return None
-    return path
-
-
-def check_ready(path: Path) -> dict | None:
-    """Read a ready file published by the wrapper, if it is fresh and complete."""
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict) or data.get("api_state") != "ready":
-        return None
-    pid = data.get("pid")
-    if isinstance(pid, int):
-        try:
-            import psutil
-
-            if not psutil.pid_exists(pid):
-                return None
-        except ImportError:
-            pass
-    return data
+    return find_project_root(engine.root, engine.launcher) or engine.root
 
 
 class ServerProcess:
@@ -229,6 +285,8 @@ class ServerProcess:
         self.spec: LaunchSpec | None = None
         self.proc: subprocess.Popen | None = None
         self.ready_file: Path | None = None
+        #: Log file the starter added itself (only when the engine supports one).
+        self.log_file: Path | None = None
         self.lines: queue.Queue[str | None] = queue.Queue()
 
     @property
@@ -241,37 +299,37 @@ class ServerProcess:
 
     @property
     def port(self) -> int:
-        if self.spec is not None and "port" in self.spec.flags:
-            try:
-                return int(self.spec.flags["port"])
-            except (TypeError, ValueError):
-                pass
+        if self.spec is not None:
+            port = effective_port(self.spec, self.profile)
+            if port:
+                return port
         return self.profile.port
 
-    def command(self) -> list[str]:
+    def _check(self, engine: Engine, spec: LaunchSpec) -> None:
+        if not _wrapper_present(engine):
+            problems = errors(check(engine, spec))
+            if problems:
+                raise ValueError("; ".join(problem.render() for problem in problems))
+        if _needs_config(engine) and not self.profile.config:
+            raise ValueError(f"{engine.family} needs a run config ({engine.family}-*.json)")
+        if self.profile.config and not Path(self.profile.config).is_file():
+            raise ValueError(f"run config not found: {self.profile.config}")
+        if engine.binary is None and not _wrapper_present(engine):
+            raise FileNotFoundError(f"{engine.family} binary not found under {self.build.path}")
+
+    def command(self, *, prepare: bool = False) -> list[str]:
         engine, spec = plan(self.build, self.profile)
         self.engine, self.spec = engine, spec
+        self.log_file = None
         if engine is None:
             raw = _raw_argv(self.build, self.profile)
             if raw is None:
                 raise FileNotFoundError(f"{self.build.binary} not found under {self.build.path}")
             return raw
-        if uses_config(engine):
-            argv = launcher_argv(engine, spec)
-            if argv is None:
-                raise FileNotFoundError(
-                    f"{engine.family} needs {engine.launcher} and its venv under {engine.root}"
-                )
-            if not spec.flags.get("config"):
-                raise ValueError(f"{engine.family} needs a run config (strata-*.json)")
-            missing = Path(str(spec.flags["config"]))
-            if not missing.is_file():
-                raise ValueError(f"run config not found: {missing}")
-            return argv
-        problems = errors(check(engine, spec))
-        if problems:
-            raise ValueError("; ".join(p.render() for p in problems))
-        return build_argv(engine, spec)
+        self._check(engine, spec)
+        cmd = build_argv(engine, spec, self.profile, prepare=prepare)
+        self.log_file = _auto_log_file(engine, cmd, effective_port(spec, self.profile))
+        return cmd
 
     def preview(self) -> tuple[list[str], list[str]]:
         """Command for display before running, plus non-fatal problems."""
@@ -281,18 +339,17 @@ class ServerProcess:
             if raw is None:
                 return [], [f"{self.build.binary} not found under {self.build.path}"]
             return raw, []
-        if uses_config(engine):
-            problems: list[str] = []
-            argv = launcher_argv(engine, spec)
-            if argv is None:
-                problems.append(f"launcher or venv missing under {engine.root}")
-                argv = []
-            if not spec.flags.get("config"):
-                problems.append("no run config chosen (strata-*.json)")
-            elif not Path(str(spec.flags["config"])).is_file():
-                problems.append(f"run config not found: {spec.flags['config']}")
-            return argv, problems
-        return build_argv(engine, spec), [p.render() for p in check(engine, spec)]
+        problems: list[str] = []
+        if not _wrapper_present(engine):
+            problems = [p.render() for p in check(engine, spec)]
+        problems += engine_flag_problems(engine, spec, self.profile)
+        if self.profile.config and not Path(self.profile.config).is_file():
+            problems.append(f"run config not found: {self.profile.config}")
+        if _needs_config(engine) and not self.profile.config:
+            problems.append(f"{engine.family} needs a run config ({engine.family}-*.json)")
+        if engine.binary is None and not _wrapper_present(engine):
+            problems.append(f"{engine.family} binary not found under {self.build.path}")
+        return build_argv(engine, spec, self.profile), problems
 
     def workdir(self) -> str:
         # Wrapper-script engines import their own packages relative to the
@@ -303,12 +360,15 @@ class ServerProcess:
         return workdir_for(self.build.path)
 
     def start(self) -> list[str]:
-        cmd = self.command()
+        cmd = self.command(prepare=True)
         self.ready_file = (
-            ready_file_path(self.engine, self.spec)
-            if self.engine is not None and uses_config(self.engine) and self.spec is not None
+            _ready_file(self.engine, port_of(self.spec), prepare=True)
+            if self.engine is not None and _wrapper_present(self.engine) and self.spec is not None
             else None
         )
+        if self.log_file is not None:
+            with contextlib.suppress(OSError):
+                self.log_file.unlink(missing_ok=True)
         env = dict(os.environ)
         if self.spec is not None:
             env.update(self.spec.env)
@@ -362,22 +422,11 @@ class ServerProcess:
         self.proc = None
 
     def health(self) -> bool:
-        path = self.engine_health_path()
-        url = f"http://127.0.0.1:{self.port}{path}"
-        try:
-            with urllib.request.urlopen(url, timeout=0.5) as response:
-                return 200 <= response.status < 300
-        except Exception:
-            return False
-
-    def engine_health_path(self) -> str:
-        if self.engine is not None:
-            return self.engine.health_path
-        return "/health"
+        return check_engine_health(self.engine, self.port, self.pid)
 
     async def health_async(self) -> bool:
         return await asyncio.to_thread(self.health)
 
 
 def describe_command(cmd: list[str]) -> str:
-    return shlex.join(cmd)
+    return join_command(cmd)

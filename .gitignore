@@ -4,3 +4,16 @@ __pycache__/
 build/
 dist/
 *.pyc
+
+# Agent tooling and its local state
+.commandcode/
+.opencode/
+.claude/
+.cursor/
+.windsurf/
+.codex/
+.gemini/
+.aider*
+AGENTS.md
+CLAUDE.md
+.copilot/

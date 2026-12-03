@@ -16,15 +16,15 @@ def test_config_roundtrip(tmp: Path) -> None:
         builds=[
             Build(
                 name="main",
-                path="D:/llama",
-                profiles=[Profile(name="q", args=["-m", "a.gguf"], port=9090)],
+                path=str(tmp / "llama"),
+                profiles=[Profile(name="q", command="-m a.gguf", port=9090)],
             )
         ]
     )
     save_config(cfg, path)
     loaded = load_config(path)
     assert loaded.builds[0].name == "main"
-    assert loaded.builds[0].profiles[0].args == ["-m", "a.gguf"]
+    assert loaded.builds[0].profiles[0].command == "-m a.gguf"
     assert loaded.builds[0].profiles[0].port == 9090
     print("config roundtrip ok")
 

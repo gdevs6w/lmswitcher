@@ -85,6 +85,10 @@ async def test_preview_then_add(tmp: Path) -> None:
             await asyncio.sleep(0.02)
         assert "llama-server.exe" in text, text
         form._submit()
+        for _ in range(200):
+            if app.config.builds:
+                break
+            await asyncio.sleep(0.02)
     assert app.config.builds and app.config.builds[0].binary == "llama-server.exe"
     print("preview then add ok")
 

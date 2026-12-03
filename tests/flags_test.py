@@ -5,8 +5,8 @@ from pathlib import Path
 from switcher.config import Build, Profile
 from switcher.engines import Engine, engine_spec, load_engine, load_seed
 from switcher.flags import merge_specs, parse_help
-from switcher.runner import ServerProcess, plan
-from switcher.spec import build_argv, check, errors, render_flags, resolve
+from switcher.runner import ServerProcess, build_argv, plan
+from switcher.spec import check, errors, render_template, resolve, split_command
 
 FAKE_HELP = """
 ----- common params -----
@@ -47,45 +47,82 @@ def test_parse_help() -> None:
     print("parse_help ok:", len(specs))
 
 
-def test_render() -> None:
-    parsed = parse_help(FAKE_HELP)
-    specs = dict(load_seed("llama"))
-    # `--help` is authoritative for existence; keep its parsed entries too.
-    for name, spec in parsed.items():
-        specs.setdefault(name, spec)
-    engine = Engine(family="llama.cpp", binary=Path("llama-server"), specs=specs)
-    spec = resolve(
-        preset="fast",
-        profile_flags={"model": "a.gguf", "ctx-size": 8192, "gpu-layers": 99, "jinja": True},
-        engine=engine,
-    )
-    argv = render_flags(engine, spec)
-    print("argv:", argv)
-    assert argv[:2] == ["--model", "a.gguf"]
-    assert "--jinja" in argv
-    assert "--flash-attn" in argv
-    assert argv[argv.index("--ctx-size") + 1] == "8192"
-    assert argv[argv.index("--gpu-layers") + 1] == "99"
-    assert argv.index("--port") < argv.index("--threads") if "--threads" in argv else True
-    print("render ok")
+def test_parse_help_long_flag_in_second_column() -> None:
+    """llama.cpp puts the long option in the next column after `-c,`."""
+    text = "-c,    --ctx-size N    size of the prompt context\n"
+    specs = parse_help(text)
+    print("merged:", specs)
+    assert "ctx-size" in specs, specs
+    assert specs["ctx-size"].aliases == ("-c",), specs
+    print("long flag column ok")
 
 
-def test_layers_override() -> None:
-    spec = resolve(
-        engine_defaults={"ctx-size": 2048},
-        preset="fast",
-        profile_flags={"ctx-size": 8192, "flash-attn": None},
-        cli_flags={"ctx-size": 16384},
+def test_wrapped_description_is_joined() -> None:
+    text = (
+        "    --vram-pool            claim the card's VRAM once at load (what is free but for the\n"
+        "                           reserve above), keep it for the whole run\n"
+        "    --port PORT            port (default: 8080)\n"
     )
-    assert spec.flags["ctx-size"] == 16384
-    assert "flash-attn" not in spec.flags, spec.flags
-    assert spec.flags["batch-size"] == 4096
-    print("layers ok")
+    specs = parse_help(text)
+    spec = specs["vram-pool"]
+    print("wrapped help:", spec.help)
+    assert spec.help == (
+        "claim the card's VRAM once at load (what is free but for the reserve above), "
+        "keep it for the whole run"
+    ), spec.help
+    assert spec.raw_help.count("\n") == 1, spec.raw_help
+    assert specs["port"].help == "port (default: 8080)", specs["port"].help
+    print("wrapped help ok")
+
+
+def test_help_regex_override() -> None:
+    text = "  --ctx-size=N    context size\n"
+    pattern = r"^\s*(?P<flags>--\S+)\s+(?P<desc>.+)$"
+    specs = parse_help(text, pattern)
+    assert "ctx-size" in specs, specs
+    assert specs["ctx-size"].help == "context size"
+    print("help regex ok")
+
+
+def test_split_keeps_windows_paths(tmp: Path) -> None:
+    # On Windows `tmp` already contains backslashes, which must survive the split.
+    model = tmp / "qwen.gguf"
+    spaced = tmp / "my model.gguf"
+    assert split_command(f"--model {model} -c 8192") == [
+        "--model",
+        str(model),
+        "-c",
+        "8192",
+    ]
+    assert split_command(f'--model "{spaced}"') == [
+        "--model",
+        str(spaced),
+    ]
+    print("split ok")
+
+
+def test_render_template() -> None:
+    argv = render_template(
+        "{binary} {args} --port {port}",
+        {"binary": "llama-server", "args": ["--model", "a.gguf"], "port": 8080},
+    )
+    assert argv == ["llama-server", "--model", "a.gguf", "--port", "8080"], argv
+    # an empty placeholder fills nothing at all
+    assert render_template("{binary} {args}", {"binary": "b", "args": []}) == ["b"]
+    print("render template ok")
+
+
+def test_alias_canonicalised() -> None:
+    engine = Engine(family="llama.cpp", binary=Path("llama-server"), specs=parse_help(FAKE_HELP))
+    spec = resolve(["-c", "8192", "-ngl", "99", "--jinja"], engine=engine)
+    assert spec.args == ["--ctx-size", "8192", "--gpu-layers", "99", "--jinja"], spec.args
+    assert not errors(check(engine, spec))
+    print("alias ok")
 
 
 def test_validation() -> None:
     engine = Engine(family="llama.cpp", binary=Path("llama-server"), specs=parse_help(FAKE_HELP))
-    spec = resolve(profile_flags={"ctxx-size": 100, "ctx-size": "not-int"})
+    spec = resolve(["--ctxx-size", "100", "--ctx-size", "not-int"])
     problems = check(engine, spec)
     rendered = [p.render() for p in problems]
     print("problems:", rendered)
@@ -98,7 +135,7 @@ def test_validation() -> None:
 
 def test_seed_has_common_flags() -> None:
     seed = load_seed("llama")
-    for name in ("model", "ctx-size", "gpu-layers", "flash-attn", "host", "port"):
+    for name in ("model", "log-file", "ctx-size", "gpu-layers", "flash-attn", "host", "port"):
         assert name in seed, name
     assert seed["flash-attn"].kind == "bool"
     print("seed ok")
@@ -146,17 +183,18 @@ def test_plan_and_preview(tmp: Path) -> None:
     build = Build(name="fake", path=str(script), binary=script.name, engine="llama.cpp")
     profile = Profile(
         name="p",
-        flags={"model": "C:/m/a.gguf", "ctx-size": 8192, "flash-attn": True},
+        command=f"--model {tmp / 'a.gguf'} --ctx-size 8192 --flash-attn",
         port=9090,
     )
     engine, spec = plan(build, profile)
     assert engine is not None
-    argv = build_argv(engine, spec)
+    argv = build_argv(engine, spec, profile)
     print("plan argv:", argv)
     assert str(script) in argv[0]
     assert "--ctx-size" in argv and "8192" in argv
     assert "--flash-attn" in argv
-    assert "--port" in argv and "9090" in argv
+    # the profile's port is applied to a plain engine that understands --port
+    assert argv[argv.index("--port") + 1] == "9090", argv
     server = ServerProcess(build, profile)
     cmd, problems = server.preview()
     assert cmd == argv, (cmd, argv)
@@ -164,24 +202,55 @@ def test_plan_and_preview(tmp: Path) -> None:
     print("plan/preview ok")
 
 
-def test_legacy_args_migrated(tmp: Path) -> None:
+def test_starter_adds_log_file(tmp: Path) -> None:
+    """The starter writes its own log, so a restarted TUI can still show it."""
     script = make_fake_binary(tmp)
     build = Build(name="fake", path=str(script), binary=script.name, engine="llama.cpp")
-    profile = Profile(name="legacy", args=["-m", "old.gguf", "-c", "4096", "--jinja"], port=8081)
+    profile = Profile(name="p", command=f"--model {tmp / 'a.gguf'} --ctx-size 8192", port=9091)
     server = ServerProcess(build, profile)
     cmd = server.command()
-    print("legacy argv:", cmd)
+    print("log argv:", cmd[-2:])
+    assert "--log-file" in cmd, cmd
+    path = Path(cmd[cmd.index("--log-file") + 1])
+    assert path.name.startswith("llama.cpp-"), path
+    assert server.log_file == path, server.log_file
+    # The path is stable, so the dry run shows exactly what start will use.
+    preview, problems = ServerProcess(build, profile).preview()
+    assert preview == cmd, (preview, cmd)
+    assert problems == [], problems
+    print("starter log file ok")
+
+
+def test_profile_log_file_wins(tmp: Path) -> None:
+    script = make_fake_binary(tmp)
+    build = Build(name="fake", path=str(script), binary=script.name, engine="llama.cpp")
+    own = tmp / "mine.log"
+    profile = Profile(name="p", command=f"--log-file {own}", port=9092)
+    server = ServerProcess(build, profile)
+    cmd = server.command()
+    print("own log argv:", cmd[-2:])
+    assert cmd.count("--log-file") == 1, cmd
+    assert str(own) in cmd
+    assert server.log_file is None, "the user's log file must not be truncated"
+    print("profile log file wins ok")
+
+
+def test_alias_command_works(tmp: Path) -> None:
+    script = make_fake_binary(tmp)
+    build = Build(name="fake", path=str(script), binary=script.name, engine="llama.cpp")
+    profile = Profile(name="short", command="-m old.gguf -c 4096 --jinja", port=8081)
+    cmd = ServerProcess(build, profile).command()
+    print("alias argv:", cmd)
     assert "--model" in cmd and "old.gguf" in cmd
     assert "--ctx-size" in cmd and "4096" in cmd
     assert "--jinja" in cmd
-    assert "--port" in cmd and "8081" in cmd
-    print("legacy ok")
+    print("alias command ok")
 
 
 def test_unknown_flag_blocks_start(tmp: Path) -> None:
     script = make_fake_binary(tmp)
     build = Build(name="fake", path=str(script), binary=script.name, engine="llama.cpp")
-    profile = Profile(name="bad", flags={"totally-bogus": 1})
+    profile = Profile(name="bad", command="--totally-bogus 1")
     server = ServerProcess(build, profile)
     try:
         server.command()
@@ -194,14 +263,20 @@ def test_unknown_flag_blocks_start(tmp: Path) -> None:
 
 if __name__ == "__main__":
     test_parse_help()
-    test_render()
-    test_layers_override()
+    test_parse_help_long_flag_in_second_column()
+    test_wrapped_description_is_joined()
+    test_help_regex_override()
+    test_render_template()
+    test_alias_canonicalised()
     test_validation()
     test_seed_has_common_flags()
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
+        test_split_keeps_windows_paths(tmp)
         test_engine_from_binary(tmp)
         test_plan_and_preview(tmp)
-        test_legacy_args_migrated(tmp)
+        test_starter_adds_log_file(tmp)
+        test_profile_log_file_wins(tmp)
+        test_alias_command_works(tmp)
         test_unknown_flag_blocks_start(tmp)
     print("all ok")

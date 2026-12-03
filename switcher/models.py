@@ -95,12 +95,3 @@ def scan_all(roots: list[str]) -> list[ModelFile]:
             seen.add(key)
             models.append(model)
     return models
-
-
-def relative_display(model: ModelFile, roots: list[str]) -> str:
-    for root in roots:
-        try:
-            return str(Path(root).name / Path(model.rel))
-        except OSError:
-            continue
-    return model.rel

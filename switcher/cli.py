@@ -24,7 +24,8 @@ def cmd_list(_: argparse.Namespace) -> int:
         print(f"{build.name}{tags}  [{build.path}] ({build.binary})")
         for profile in build.profiles:
             port = f":{profile.port}"
-            print(f"    {profile.name} {port}  {' '.join(profile.args)}")
+            command = profile.command or (profile.config and f"(config {profile.config})") or ""
+            print(f"    {profile.name} {port}  {command}")
     if config.model_dirs:
         from .models import scan_all
 

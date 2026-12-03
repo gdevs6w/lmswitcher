@@ -17,6 +17,7 @@ from textual.widgets import RichLog  # noqa: E402
 
 from switcher.app import SwitcherApp  # noqa: E402
 from switcher.config import Build, Config  # noqa: E402
+from switcher.engines import engine_spec  # noqa: E402
 from switcher.processes import log_path_for, read_since, read_tail  # noqa: E402
 from switcher.processes_screen import ProcessesScreen  # noqa: E402
 
@@ -36,7 +37,25 @@ def test_log_path_from_config(tmp: Path) -> None:
     config = tmp / "strata-x.json"
     config.write_text(json.dumps({"log": str(log)}), encoding="utf-8")
     assert log_path_for(["python", "server.py", "--config", str(config)]) == str(log)
+    assert (
+        log_path_for(
+            ["python", "server.py", "--config", str(config)], engine_spec("strata")
+        )
+        == str(log)
+    )
     print("log path from config ok")
+
+
+def test_log_flag_comes_from_engine(tmp: Path) -> None:
+    """A custom log flag works only when the engine says so."""
+    from dataclasses import replace
+
+    log = tmp / "custom.log"
+    log.write_text("x\n", encoding="utf-8")
+    custom = replace(engine_spec("llama.cpp"), log_flag="log-path")
+    assert log_path_for(["llama-server", "--log-path", str(log)], custom) == str(log)
+    assert log_path_for(["llama-server", "--log-file", str(log)], custom) is None
+    print("engine log flag ok")
 
 
 def test_tail_and_since(tmp: Path) -> None:
@@ -100,13 +119,15 @@ async def test_console_follows_process(tmp: Path) -> None:
             print("servers:", [(s.pid, s.log_path) for s in screen.servers])
             assert any(s.log_path == str(log) for s in screen.servers), screen.servers
 
-            # select the server row and open the console
+            # select OUR server row (the machine may run other engines too)
             table = screen.query_one("#proc-table")
             for index in range(table.row_count):
                 row = table.get_row_at(index)
-                if row[0] == "server":
+                if row[0] == "server" and f"pid {proc.pid}" in str(row[1]):
                     table.move_cursor(row=index)
                     break
+            else:
+                raise AssertionError(f"our pid {proc.pid} is not in the table")
             await pilot.pause()
             screen.action_toggle_console()
             await pilot.pause()
@@ -137,6 +158,7 @@ async def main(tmp: Path) -> None:
         (tmp / name).mkdir(parents=True, exist_ok=True)
     test_log_path_from_flags(tmp / "a")
     test_log_path_from_config(tmp / "b")
+    test_log_flag_comes_from_engine(tmp / "b")
     test_tail_and_since(tmp / "c")
     await test_console_follows_process(tmp / "d")
 
