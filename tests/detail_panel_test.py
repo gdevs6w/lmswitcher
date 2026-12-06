@@ -286,9 +286,17 @@ async def test_command_section_and_copy(tmp: Path) -> None:
         text = command.text
         print("command:", text)
         assert "--ctx-size" in text, text
+        # The copy button must actually be on screen: a header row whose whole
+        # height went into padding rendered both the label and the button with
+        # zero content height, so the button was unclickable but still pressable
+        # in a test. Its region has to sit inside the screen.
+        copy = detail.query_one("#detail-copy", Button)
+        assert copy.display and copy.region.height == 1, copy.region
+        assert app.screen.region.contains_region(copy.region), copy.region
+        assert copy.region.y < command.region.y, (copy.region, command.region)
         copied: list[str] = []
         app.copy_to_clipboard = lambda text: copied.append(text)  # type: ignore[method-assign]
-        detail.query_one("#detail-copy", Button).press()
+        copy.press()
         await pilot.pause()
         assert copied and "--ctx-size" in copied[0], copied
     print("command section ok")

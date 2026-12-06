@@ -2191,8 +2191,8 @@ class SwitcherApp(App):
     #detail-toggle:hover, #detail-sort:hover, #detail-copy:hover {
         background: $primary; color: $text;
     }
-    #detail-command-header { height: 1; padding: 1 1 0 1; }
-    #detail-command-header .detail-label { width: 1fr; padding: 1 0 0 0; height: 1; }
+    #detail-command-header { height: 2; padding: 1 1 0 1; }
+    #detail-command-header .detail-label { width: 1fr; padding: 0; height: 1; }
     #detail-command {
         height: 6; margin: 0 1; border: none; background: $surface;
     }
