@@ -101,6 +101,12 @@ async def test_no_false_exit_while_spawning(tmp: Path) -> None:
                 app._refresh_status()
                 await asyncio.sleep(0.1)
             assert not app._exited, "reported a false exit during spawn"
+            # The spawn runs in a worker thread and may finish a moment after
+            # the loop above; wait for it instead of racing the clock.
+            for _ in range(100):
+                if app.server is not None and app.server.running:
+                    break
+                await asyncio.sleep(0.05)
             assert app.server is not None and app.server.running, "did not start"
             app.action_stop()
             for _ in range(200):

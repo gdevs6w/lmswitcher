@@ -114,7 +114,7 @@ async def test_profile_form_lists_configs(tmp: Path) -> None:
     captured: list[object] = []
     async with app.run_test() as pilot:
         await pilot.pause()
-        app.push_screen(ProfileForm([], engine_spec("strata"), build), captured.append)
+        app.push_screen(ProfileForm(engine_spec("strata"), build), captured.append)
         await pilot.pause()
         form = app.screen
         assert isinstance(form, ProfileForm), form

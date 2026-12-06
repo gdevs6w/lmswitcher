@@ -89,7 +89,7 @@ async def test_form_from_bin_build(tmp: Path) -> None:
     app.config = Config(builds=[build])
     async with app.run_test() as pilot:
         await pilot.pause()
-        app.push_screen(ProfileForm([], engine_spec("strata"), build))
+        app.push_screen(ProfileForm(engine_spec("strata"), build))
         await pilot.pause()
         form = app.screen
         assert form._uses_config, "wrapper not detected for terminal/bin build"

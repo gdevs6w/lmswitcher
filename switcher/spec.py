@@ -20,7 +20,6 @@ from .engines import Engine
 #: Placeholders the command templates may use.
 PLACEHOLDERS = ("binary", "args", "port", "host", "root", "python", "launcher", "config", "ready")
 
-_TOKEN_RE = re.compile(r'"[^"]*"|\'[^\']*\'|\S+')
 _PLACEHOLDER_RE = re.compile(r"\{([a-z_]+)\}")
 
 
@@ -46,22 +45,84 @@ class LaunchSpec:
     env: dict[str, str] = field(default_factory=dict)
 
 
-def _unquote(token: str) -> str:
+def unquote(token: str) -> str:
+    """Drop one pair of wrapping quotes from a value.
+
+    "Copy as path" in Explorer hands over `"C:\\models\\a b.gguf"` including the
+    quotes. A field value must not keep them: the quotes are syntax, not part of
+    the path, and passing them to the engine makes it reject the argument.
+    """
     if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
         return token[1:-1]
     return token
 
 
 def split_command(text: str) -> list[str]:
-    """Split a command string into tokens, keeping Windows paths intact."""
-    return [_unquote(match.group(0)) for match in _TOKEN_RE.finditer(text or "")]
+    """Split a command string into tokens, keeping Windows paths intact.
+
+    A hand-written parser instead of `shlex`: backslashes are path separators
+    on Windows and must not be eaten as escapes. Quoted sections group text;
+    a doubled quote inside a quoted section is one literal quote, so the output
+    of `quote` always splits back into the same token.
+    """
+    tokens: list[str] = []
+    buffer: list[str] = []
+    quote: str | None = None
+    started = False
+    index = 0
+    while index < len(text or ""):
+        char = text[index]
+        if quote is not None:
+            if char == quote:
+                if index + 1 < len(text) and text[index + 1] == quote:
+                    buffer.append(char)
+                    index += 2
+                    continue
+                quote = None
+                index += 1
+                continue
+            buffer.append(char)
+            index += 1
+            continue
+        if char == '"':
+            quote = char
+            started = True
+            index += 1
+            continue
+        # Single quotes quote a whole argument (PowerShell style), but an
+        # apostrophe inside `C:\O'Brien\...` stays a literal character.
+        if char == "'" and not started:
+            quote = char
+            started = True
+            index += 1
+            continue
+        if char.isspace():
+            if started:
+                tokens.append("".join(buffer))
+                buffer = []
+                started = False
+            index += 1
+            continue
+        buffer.append(char)
+        started = True
+        index += 1
+    if started:
+        tokens.append("".join(buffer))
+    return tokens
 
 
 def quote(token: str) -> str:
-    """Quote a token for display if it contains whitespace or quotes."""
-    if not token or re.search(r'[\s"]', token):
-        return '"' + token.replace('"', '\\"') + '"'
-    return token
+    """Quote a token for display if it contains whitespace or quotes.
+
+    Doubling the quotes is the Windows way of embedding one inside a quoted
+    argument, and it is the inverse of `split_command`, so display -> parse
+    round-trips instead of accumulating backslashes on every save.
+    """
+    if not token:
+        return '""'
+    if not re.search(r'[\s"]', token):
+        return token
+    return '"' + token.replace('"', '""') + '"'
 
 
 def join_command(args: list[str]) -> str:
@@ -114,13 +175,32 @@ def resolve(
     return LaunchSpec(args=args, env=dict(env or {}))
 
 
+def is_flag_token(token: str) -> bool:
+    """A token that names a flag, as opposed to a value that starts with `-`.
+
+    Negative numbers (`-1`, `-0.5`, `-1e3`) are values, and so are the bare
+    `-`/`--`. Everything else starting with a dash is a flag. Without this,
+    `--jinja -m path` paired `jinja` with the `-m` alias and dropped the model.
+    """
+    if not token.startswith("-") or token in ("-", "--"):
+        return False
+    body = token.lstrip("-")
+    if not body:
+        return False
+    try:
+        float(body)
+    except ValueError:
+        return True
+    return False
+
+
 def iter_flags(args: list[str]) -> list[tuple[str, str | None]]:
     """Pair each `--flag` token with its value, or None for a bare flag."""
     pairs: list[tuple[str, str | None]] = []
     index = 0
     while index < len(args):
         token = args[index]
-        if not token.startswith("-") or token in ("-", "--"):
+        if not is_flag_token(token):
             index += 1
             continue
         name = token.lstrip("-")
@@ -129,7 +209,7 @@ def iter_flags(args: list[str]) -> list[tuple[str, str | None]]:
             pairs.append((name.lower(), value))
             index += 1
             continue
-        has_value = index + 1 < len(args) and not args[index + 1].startswith("--")
+        has_value = index + 1 < len(args) and not is_flag_token(args[index + 1])
         pairs.append((name.lower(), args[index + 1] if has_value else None))
         index += 2 if has_value else 1
     return pairs

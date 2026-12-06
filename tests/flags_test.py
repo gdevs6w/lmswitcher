@@ -6,7 +6,17 @@ from switcher.config import Build, Profile
 from switcher.engines import Engine, engine_spec, load_engine, load_seed
 from switcher.flags import merge_specs, parse_help
 from switcher.runner import ServerProcess, build_argv, plan
-from switcher.spec import check, errors, render_template, resolve, split_command
+from switcher.spec import (
+    check,
+    errors,
+    iter_flags,
+    join_command,
+    quote,
+    render_template,
+    resolve,
+    split_command,
+    unquote,
+)
 
 FAKE_HELP = """
 ----- common params -----
@@ -99,6 +109,39 @@ def test_split_keeps_windows_paths(tmp: Path) -> None:
         str(spaced),
     ]
     print("split ok")
+
+
+def test_quoting_round_trips() -> None:
+    """Display text and argv must be inverse operations, or saves grow quotes."""
+    tokens = [
+        "C:\\models\\a.gguf",
+        "C:\\models\\my model.gguf",
+        'C:\\dir with space\\"quoted".gguf',
+        "",
+    ]
+    for token in tokens:
+        text = join_command(["--model", token])
+        assert split_command(text) == ["--model", token], (token, text)
+    assert quote('a"b') == '"a""b"'
+    assert split_command('"a""b"') == ['a"b']
+    # Explorer's "Copy as path" wraps the path in quotes.
+    spaced = "C:\\models\\my model.gguf"
+    assert unquote(f'"{spaced}"') == spaced
+    print("quote round-trip ok")
+
+
+def test_iter_flags_keeps_short_alias_and_negatives() -> None:
+    """A bare bool must not swallow the next flag, and negative numbers are values."""
+    pairs = iter_flags(["--jinja", "-m", "C:\\a b\\x.gguf", "--ctx-size", "8192"])
+    assert ("jinja", None) in pairs, pairs
+    assert ("m", "C:\\a b\\x.gguf") in pairs, pairs
+    assert ("ctx-size", "8192") in pairs, pairs
+
+    pairs = iter_flags(["--temp", "-0.5", "--top-k", "-1", "--no-mmap"])
+    assert ("temp", "-0.5") in pairs, pairs
+    assert ("top-k", "-1") in pairs, pairs
+    assert ("no-mmap", None) in pairs, pairs
+    print("iter_flags ok")
 
 
 def test_render_template() -> None:
@@ -266,6 +309,8 @@ if __name__ == "__main__":
     test_parse_help_long_flag_in_second_column()
     test_wrapped_description_is_joined()
     test_help_regex_override()
+    test_quoting_round_trips()
+    test_iter_flags_keeps_short_alias_and_negatives()
     test_render_template()
     test_alias_canonicalised()
     test_validation()

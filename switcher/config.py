@@ -56,7 +56,7 @@ class Config:
 
 def _legacy_command(raw: dict) -> str:
     """Older profiles stored `args`/`flags`; fold them into one command line."""
-    from .spec import quote
+    from .spec import join_command
 
     if "command" in raw:
         return str(raw["command"])
@@ -71,8 +71,8 @@ def _legacy_command(raw: dict) -> str:
                 if not value:
                     tokens.pop()
             elif value is not None:
-                tokens.append(quote(str(value)))
-    return " ".join(tokens)
+                tokens.append(str(value))
+    return join_command(tokens)
 
 
 def _profile_from_dict(raw: dict) -> Profile:

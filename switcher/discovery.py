@@ -85,6 +85,51 @@ def _scan(root: Path, names: tuple[str, ...]) -> Path | None:
     return None
 
 
+def list_binaries(path: str) -> list[str]:
+    """Every executable a build could start, for the build form's picker.
+
+    A build folder may hold several programs (`strata.exe`, `strata-vision.exe`,
+    `strata-q4-lite.exe`), and which one is the server is not something a name
+    heuristic can decide. Listing the real files lets the user choose instead
+    of silently taking the first match.
+    """
+    root = Path(path).expanduser()
+    if root.is_file():
+        return [root.name] if is_executable(root) else []
+    if not root.is_dir():
+        return []
+    found: set[str] = set()
+    scanned: set[Path] = set()
+    budget = MAX_SCAN_ENTRIES
+    queue: list[tuple[Path, int]] = []
+    for sub in SEARCH_SUBDIRS:
+        directory = root / sub if sub else root
+        if directory.is_dir() and directory not in scanned:
+            queue.append((directory, 0))
+    while queue and budget > 0:
+        directory, depth = queue.pop(0)
+        if directory in scanned:
+            continue
+        scanned.add(directory)
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    budget -= 1
+                    if budget <= 0:
+                        break
+                    if entry.is_file(follow_symlinks=False) and is_executable(
+                        Path(entry.path)
+                    ):
+                        found.add(entry.name)
+                    elif depth < 2 and entry.is_dir(follow_symlinks=False):
+                        child = Path(entry.path)
+                        if child not in scanned:
+                            queue.append((child, depth + 1))
+        except OSError:
+            continue
+    return sorted(found, key=str.lower)
+
+
 def discover(path: str) -> tuple[str, str] | None:
     from .engines import default_binary
 

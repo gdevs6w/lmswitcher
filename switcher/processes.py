@@ -31,13 +31,14 @@ def _process_names() -> set[str]:
     return names | {name.replace("-", "_") for name in names}
 
 
-def _looks_like_wrapper(cmdline: list[str]) -> bool:
+def _looks_like_wrapper(cmdline: list[str], launchers: set[str] | None = None) -> bool:
     """A wrapper engine runs as `python .../server.py`, not under its engine name.
 
     Without this the strata HTTP server is invisible: the process is
     `python.exe`, so it never matches `process_names()`.
     """
-    launchers = launcher_names()
+    if launchers is None:
+        launchers = launcher_names()
     if not launchers:
         return False
     for token in cmdline:
@@ -225,7 +226,14 @@ def scan_builds(config: Config) -> list[ScannedBuild]:
 
 
 def list_servers(config: Config) -> list[RunningServer]:
-    """Live engine processes, annotated with the build they belong to."""
+    """Live engine processes, annotated with the build they belong to.
+
+    Two passes on purpose: reading `cmdline`/`exe` costs a syscall per process
+    (~20 ms for 350 processes, every 2 s), so they are only read for processes
+    whose name can plausibly be an engine. Loopback HTTP servers run as
+    `python.exe`, so python processes are candidates too and are confirmed by
+    their command line in the second pass.
+    """
     if psutil is None:
         return []
     from .runner import resolve_engine_spec
@@ -233,16 +241,23 @@ def list_servers(config: Config) -> list[RunningServer]:
     specs = {build.name: resolve_engine_spec(build) for build in config.builds}
     servers: list[RunningServer] = []
     names = _process_names()
-    for proc in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
+    launchers = launcher_names()
+    candidates = names | {"python", "python3", "pythonw"}
+    for proc in psutil.process_iter(["pid", "name"]):
         name = _proc_name(proc)
+        if name not in candidates:
+            continue
         try:
+            # One round-trip to the process instead of two: `cmdline()` and
+            # `exe()` each fetch the whole process info separately.
+            proc.oneshot()
             info = proc.info
-            cmdline = list(info.get("cmdline") or [])
-            exe = info.get("exe") or (cmdline[0] if cmdline else "")
+            cmdline = list(proc.cmdline())
+            exe = proc.exe()
         except (psutil.Error, OSError):
             continue
         if name not in names and not (
-            _looks_like_wrapper(cmdline) and _port_from_cmdline(cmdline) is not None
+            _looks_like_wrapper(cmdline, launchers) and _port_from_cmdline(cmdline) is not None
         ):
             continue
         port = _port_from_cmdline(cmdline)

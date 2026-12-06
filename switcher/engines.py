@@ -405,13 +405,30 @@ def find_configs(root: Path | str, spec: EngineSpec) -> list[Path]:
     return []
 
 
+#: (path, mtime_ns, size) -> parsed run config. `config_port`/`describe_config`
+#: sit on the 1 s status tick, and re-reading the same JSON from disk there was
+#: pure waste: the file only changes when the user or setup rewrites it.
+_RUN_CONFIG_CACHE: dict[str, tuple[int, int, dict]] = {}
+
+
 def read_run_config(path: Path) -> dict:
     """Read a run config's few fields switcher needs; never raises."""
+    key = str(path)
+    try:
+        stat = path.stat()
+    except OSError:
+        _RUN_CONFIG_CACHE.pop(key, None)
+        return {}
+    cached = _RUN_CONFIG_CACHE.get(key)
+    if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+        return cached[2]
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+        data = {}
+    result = data if isinstance(data, dict) else {}
+    _RUN_CONFIG_CACHE[key] = (stat.st_mtime_ns, stat.st_size, result)
+    return result
 
 
 def describe_config(path: Path) -> str:

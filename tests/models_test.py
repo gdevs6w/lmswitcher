@@ -112,25 +112,24 @@ async def test_models_screen_paste(tmp: Path) -> None:
     print("paste add ok")
 
 
-async def test_profile_form_select(tmp: Path) -> None:
-    from textual.widgets import Select
+async def test_profile_form_arguments_are_text(tmp: Path) -> None:
+    """The form has no separate model widget: the model is just argument text."""
+    from textual.widgets import Input
 
     from switcher.app import SwitcherApp
-    from switcher.models import ModelFile
 
-    models = [ModelFile(path=str(tmp / "a.gguf"), root=str(tmp), rel="a.gguf", size=10)]
     app = SwitcherApp()
     app.config = Config()
     captured: list[object] = []
     async with app.run_test() as pilot:
         await pilot.pause()
-        app.push_screen(ProfileForm(models), captured.append)
+        app.push_screen(ProfileForm(), captured.append)
         await pilot.pause()
         form = app.screen
         assert isinstance(form, ProfileForm), form
-        form.query_one("#name").value = "test"
-        select = form.query_one("#model", Select)
-        select.value = str(tmp / "a.gguf")
+        assert not form.query("#model")
+        form.query_one("#name", Input).value = "test"
+        form.query_one("#command", Input).value = f"--model {tmp / 'a.gguf'} -c 4096"
         await pilot.pause()
         form._submit()
         for _ in range(100):
@@ -141,7 +140,7 @@ async def test_profile_form_select(tmp: Path) -> None:
     profile = captured[0]
     assert profile.command.startswith(f"--model {tmp / 'a.gguf'}"), profile.command
     assert profile.name == "test"
-    print("profile form select ok")
+    print("profile form arguments-text ok")
 
 
 async def main(tmp: Path) -> None:
@@ -150,7 +149,7 @@ async def main(tmp: Path) -> None:
     test_config_model_dirs(tmp)
     await test_models_screen_add_dir(tmp)
     await test_models_screen_paste(tmp)
-    await test_profile_form_select(tmp)
+    await test_profile_form_arguments_are_text(tmp)
 
 
 if __name__ == "__main__":

@@ -219,7 +219,7 @@ async def test_editing_a_profile_saves_in_place(tmp: Path) -> None:
         original = build.profiles[1]
 
         app.push_screen(
-            ProfileForm([], "llama.cpp", build, profile=original),
+            ProfileForm("llama.cpp", build, profile=original),
             lambda edited: app._apply_profile_edit(build, original, edited),
         )
         await pilot.pause()

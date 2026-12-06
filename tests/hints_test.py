@@ -16,7 +16,7 @@ from switcher.models import ModelFile  # noqa: E402
 
 
 async def open_profile_form(app, pilot, engine: str) -> ProfileForm:
-    app.push_screen(ProfileForm([], engine))
+    app.push_screen(ProfileForm(engine))
     await pilot.pause()
     form = app.screen
     assert isinstance(form, ProfileForm), form
@@ -75,11 +75,11 @@ async def test_strata_profile_without_wrapper(tmp: Path) -> None:
     captured: list[object] = []
     async with app.run_test() as pilot:
         await pilot.pause()
-        app.push_screen(ProfileForm([model], "strata"), captured.append)
+        app.push_screen(ProfileForm("strata"), captured.append)
         await pilot.pause()
         form = app.screen
         form.query_one("#name", Input).value = "p"
-        form.query_one("#model").value = model.path
+        form.query_one("#command", Input).value = f"--model {model.path}"
         await pilot.pause()
         form._submit()
         for _ in range(100):

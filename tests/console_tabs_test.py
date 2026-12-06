@@ -2,6 +2,7 @@
 
 import asyncio
 import tempfile
+import time
 from pathlib import Path
 
 import _isolate
@@ -208,6 +209,47 @@ async def test_switching_keeps_scrollback(tmp: Path) -> None:
     print("scrollback kept ok")
 
 
+async def test_long_lines_are_capped_for_the_pane(tmp: Path) -> None:
+    """A chatty engine must not wedge the UI through the console.
+
+    `RichLog.write` wraps every line, and the cost grows faster than the text:
+    a 400-line repaint of strata's ~4000-char lines took ~900 ms on the UI
+    thread (a visible freeze), 500-char lines take ~90 ms. The pane therefore
+    caps line length and writes a batch with one `write`.
+    """
+    from switcher.consoles import LINE_CAP, shorten
+
+    long_line = "x" * (LINE_CAP * 4)
+    assert len(shorten(long_line)) == LINE_CAP + 1, len(shorten(long_line))
+    assert shorten("short") == "short"
+
+    app = SwitcherApp()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        panel = app.query_one(ConsolePanel)
+        tab = "build:alpha"
+        panel.ensure(tab, "alpha")
+        panel.select(tab)
+        await pilot.pause()
+
+        body = panel.query_one("#console-log")
+        started = time.perf_counter()
+        panel.append(tab, [long_line] * 400)
+        elapsed = (time.perf_counter() - started) * 1000
+        print(f"400 capped long lines: {elapsed:.0f} ms, {len(body.lines)} strips")
+        # Uncapped this is ~900 ms; capped it is tens of ms.
+        assert elapsed < 400, elapsed
+        assert all(len(line) <= LINE_CAP + 1 for line in panel.tabs[tab].lines[:5])
+        # The buffer keeps the capped form, so re-showing the tab is cheap too.
+        started = time.perf_counter()
+        panel.select("app")
+        await pilot.pause()
+        panel.select(tab)
+        await pilot.pause()
+        assert (time.perf_counter() - started) * 1000 < 500
+    print("long lines capped ok")
+
+
 async def main(tmp: Path) -> None:
     await test_tabs_are_one_line(tmp / "a")
     await test_detects_running_builds_async(tmp / "b")
@@ -216,6 +258,7 @@ async def main(tmp: Path) -> None:
     await test_tab_disappears_when_build_stops(tmp / "d")
     await test_switcher_tab_gets_app_output(tmp / "e")
     await test_switching_keeps_scrollback(tmp / "f")
+    await test_long_lines_are_capped_for_the_pane(tmp / "g")
 
 
 if __name__ == "__main__":

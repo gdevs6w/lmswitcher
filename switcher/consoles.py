@@ -10,6 +10,7 @@ import asyncio
 from dataclasses import dataclass, field
 
 from rich.markup import escape
+from rich.text import Text
 from textual import work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
@@ -21,8 +22,36 @@ from .status import BuildStatus, status_dot
 #: Lines kept per tab, so switching back does not lose the recent output.
 BUFFER_LINES = 400
 
+#: Longest line kept for display. `RichLog.write` wraps every line it is given
+#: and the cost grows faster than the text size: 4000-character lines (strata's
+#: `--help`-style output) cost ~900 ms for a 400-line repaint, 500-character
+#: lines cost ~90 ms. The log file itself is untouched; only the pane is capped.
+LINE_CAP = 500
+
+#: Marker appended to a line that was shortened for the pane.
+ELLIPSIS = "…"
+
 APP_KEY = "app"
 APP_LABEL = "switcher"
+
+
+def shorten(line: str) -> str:
+    """Trim a line to what the pane can show without wrapping itself to death."""
+    return line if len(line) <= LINE_CAP else line[:LINE_CAP] + ELLIPSIS
+
+
+def write_lines(log: RichLog, lines: list[str]) -> None:
+    """Append many lines to a `RichLog` in one render.
+
+    `RichLog.write` measures, wraps and repaints the whole widget per call, so
+    400 individual writes cost ~40 ms on the UI thread. One joined write keeps
+    the same lines in memory but pays that cost once. Over-long lines are cut
+    first: wrapping is where that cost actually explodes.
+    """
+    if not lines:
+        return
+    capped = [shorten(line) for line in lines]
+    log.write(Text("\n".join(capped)) if len(capped) > 1 else capped[0])
 
 
 @dataclass
@@ -69,18 +98,26 @@ class ConsolePanel(Vertical):
         The status is the build pane's own, so the dot here is never invented.
         """
         changed = False
+        #: The active tab's own body changed, so it must be repainted. Changing
+        #: another tab's status must not repaint (and re-wrap) the visible log.
+        active_changed = False
         seen: set[str] = set()
         for key, label, path, initial, status in entries:
             seen.add(key)
             tab = self.tabs.get(key)
             if tab is None:
                 tab = ConsoleTab(
-                    key=key, label=label, path=path, lines=list(initial), status=status
+                    key=key,
+                    label=label,
+                    path=path,
+                    lines=[shorten(line) for line in initial],
+                    status=status,
                 )
                 if initial:
                     tab.offset = self._offset_now(path)
                 self.tabs[key] = tab
                 changed = True
+                active_changed |= key == self.active
                 continue
             if tab.label != label:
                 tab.label = label
@@ -93,18 +130,22 @@ class ConsolePanel(Vertical):
             rotated = bool(path and self._offset_now(path) < tab.offset)
             if path != tab.path or rotated:
                 tab.path = path
-                tab.lines = list(initial)
+                tab.lines = [shorten(line) for line in initial]
                 tab.offset = self._offset_now(path)
                 changed = True
+                active_changed |= key == self.active
         for key in list(self.tabs):
             if key != APP_KEY and key not in seen:
                 del self.tabs[key]
                 changed = True
+                active_changed |= key == self.active
         if self.active not in self.tabs:
             self.active = APP_KEY
             changed = True
+            active_changed = True
         if changed:
             self._render_bar()
+        if active_changed:
             self._show_active()
 
     @staticmethod
@@ -160,12 +201,13 @@ class ConsolePanel(Vertical):
             tab = ConsoleTab(key=key, label=key)
             self.tabs[key] = tab
             self._render_bar()
+        # The buffer keeps what the pane shows: a capped line, so switching back
+        # to the tab costs the same as the live append did.
+        lines = [shorten(line) for line in lines]
         tab.lines.extend(lines)
         del tab.lines[:-BUFFER_LINES]
         if key == self.active:
-            log = self._body()
-            for line in lines:
-                log.write(line)
+            write_lines(self._body(), lines)
 
     def write(self, key: str, line: str) -> None:
         self.append(key, [line])
@@ -174,21 +216,39 @@ class ConsolePanel(Vertical):
         return self.query_one("#console-log", RichLog)
 
     def _render_bar(self) -> None:
+        """Reconcile the tab bar in place.
+
+        Tearing every button down and mounting new ones (what this used to do)
+        costs ~3.5 ms and loses keyboard focus every 2 s, because a focused
+        button that is removed cannot keep focus. Only the delta is touched.
+        """
         bar = self.query_one("#console-tabs", Horizontal)
-        # Removal is asynchronous; strip the old marker so two renders can
-        # never leave two active tabs in the DOM at once.
-        for child in bar.children:
-            child.remove_class("-active")
-        bar.remove_children()
+        existing: dict[str, Button] = {}
+        for child in list(bar.children):
+            key = getattr(child, "tab_key", None)
+            if key is None:
+                child.remove()
+                continue
+            existing[key] = child  # type: ignore[assignment]
+
+        for key in [key for key in existing if key not in self.tabs]:
+            existing.pop(key).remove()
+
         for tab in self.tabs.values():
-            button = Button(
-                tab.tab_text(),
-                classes="console-tab" + (" -active" if tab.key == self.active else ""),
-                compact=True,
-                flat=True,
-            )
-            button.tab_key = tab.key  # type: ignore[attr-defined]
-            bar.mount(button)
+            label = tab.tab_text()
+            button = existing.get(tab.key)
+            if button is None:
+                button = Button(
+                    label,
+                    classes="console-tab",
+                    compact=True,
+                    flat=True,
+                )
+                button.tab_key = tab.key  # type: ignore[attr-defined]
+                bar.mount(button)
+            elif str(button.label) != label:
+                button.label = label
+            button.set_class(tab.key == self.active, "-active")
 
     def _running_tabs(self) -> list[ConsoleTab]:
         return [t for k, t in self.tabs.items() if k != APP_KEY]
@@ -198,8 +258,7 @@ class ConsolePanel(Vertical):
         log.clear()
         tab = self.tabs.get(self.active)
         if tab is not None:
-            for line in tab.lines[-BUFFER_LINES:]:
-                log.write(line)
+            write_lines(log, tab.lines[-BUFFER_LINES:])
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         key = getattr(event.button, "tab_key", None)

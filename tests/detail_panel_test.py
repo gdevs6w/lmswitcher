@@ -8,10 +8,10 @@ import _isolate
 
 _isolate.self_check()
 
-from textual.widgets import Button, Input, ListView, Select, Static  # noqa: E402
+from textual.widgets import Button, Input, ListView, Select, TextArea  # noqa: E402
 
 import switcher.app as app_module  # noqa: E402
-from switcher.app import ProfileDetail, SwitcherApp  # noqa: E402
+from switcher.app import PathPicker, ProfileDetail, SwitcherApp  # noqa: E402
 from switcher.config import Build, Config, Profile  # noqa: E402
 from switcher.processes import RunningServer  # noqa: E402
 
@@ -42,11 +42,11 @@ async def test_fields_follow_the_command(tmp: Path) -> None:
         app._reload_builds()
         await pilot.pause()
         detail = app.query_one(ProfileDetail)
-        flags = [row.flag for row in detail._rows]
+        flags = detail.visible_flags
         print("rows:", flags[:5], "...", len(flags))
-        assert flags == ["port", "ctx-size"], flags
-        model = detail.query_one("#detail-model", Select)
-        assert model.value == model_path(tmp), model.value
+        assert flags == ["port", "model", "ctx-size"], flags
+        model = next(row for row in detail._rows if row.flag == "model")
+        assert model._input.value == model_path(tmp), model._input.value
         assert detail.query_one("#detail-name", Input).value == "p1"
         port = next(row for row in detail._rows if row.flag == "port")
         assert port._input.value == "18080", port._input.value
@@ -96,7 +96,14 @@ async def test_inputs_accept_typing(tmp: Path) -> None:
     print("detail typing ok")
 
 
-async def test_bool_checkbox_toggles(tmp: Path) -> None:
+async def test_bool_input_toggles(tmp: Path) -> None:
+    """An optional-value bool keeps the value it is given (`on`/`off`/`auto`).
+
+    `--flash-attn [on|off|auto]` is not a plain switch: a bare `--flash-attn`
+    makes llama.cpp eat the next token as its value (`--flash-attn --n-cpu-moe`
+    → "unknown value for --flash-attn: '--n-cpu-moe'"), and dropping `off` would
+    silently fall back to the default `auto`. So the value must round-trip.
+    """
     app = SwitcherApp()
     app.config = Config(builds=[fake_build(tmp, "--flash-attn")])
     async with app.run_test(size=(140, 40)) as pilot:
@@ -105,17 +112,54 @@ async def test_bool_checkbox_toggles(tmp: Path) -> None:
         await pilot.pause()
         detail = app.query_one(ProfileDetail)
         row = next(row for row in detail._rows if row.flag == "flash-attn")
-        assert row._check is not None and row._check.value is True
-        row._check.value = False
+        assert row._input is not None and row._input.value == "on"
+        row._input.value = "off"
         await pilot.pause()
-        print("checkbox after toggle:", row._check.value)
-        assert row._check.value is False
+        print("bool input after toggle:", row._input.value)
+        detail.query_one("#detail-apply").press()
+        await pilot.pause()
+        command = app.config.builds[0].profiles[0].command
+        print("with bool off:", command)
+        # `off` is a real value for this flag, not "absent".
+        assert "--flash-attn off" in command, command
+
+        # Clearing the field is what removes the flag entirely.
+        row = next(row for row in detail._rows if row.flag == "flash-attn")
+        row._input.value = ""
         detail.query_one("#detail-apply").press()
         await pilot.pause()
         command = app.config.builds[0].profiles[0].command
         print("without bool:", command)
-        assert "--flash-attn" not in command
+        assert "--flash-attn" not in command, command
     print("detail bool ok")
+
+
+async def test_optional_value_flag_keeps_its_value(tmp: Path) -> None:
+    """`--flash-attn on` must stay `--flash-attn on`, never a bare flag.
+
+    A bare `--flash-attn` makes llama.cpp consume the next token as its value,
+    which crashed with: unknown value for --flash-attn: '--n-cpu-moe'.
+    """
+    app = SwitcherApp()
+    app.config = Config(builds=[fake_build(tmp, "--flash-attn on --n-cpu-moe 32")])
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app._reload_builds()
+        await pilot.pause()
+        detail = app.query_one(ProfileDetail)
+        row = next(row for row in detail._rows if row.flag == "flash-attn")
+        assert row._input.value == "on", row._input.value
+        detail.query_one("#detail-apply").press()
+        await pilot.pause()
+        command = app.config.builds[0].profiles[0].command
+        print("saved:", command)
+        assert "--flash-attn on" in command, command
+        assert "--n-cpu-moe 32" in command, command
+        # Re-applying with no edits must not drift to the bare form.
+        detail.query_one("#detail-apply").press()
+        await pilot.pause()
+        assert app.config.builds[0].profiles[0].command == command
+    print("optional value kept ok")
 
 
 async def test_add_parameter_from_the_engine_list(tmp: Path) -> None:
@@ -127,10 +171,16 @@ async def test_add_parameter_from_the_engine_list(tmp: Path) -> None:
         await pilot.pause()
         detail = app.query_one(ProfileDetail)
         select = detail.query_one("#detail-add", Select)
-        assert any(value == "alias" for _, value in select._options)
+        # Every engine flag already has a row; collapsed hides the empty ones,
+        # so "add parameter" offers exactly those hidden rows.
+        offered = [value for _, value in select._options if isinstance(value, str) and value]
+        print("add offers:", offered[:6], "...", len(offered))
+        assert "alias" in offered, offered
+        assert all(flag not in detail.visible_flags for flag in offered)
         select.value = "alias"
         detail.query_one("#detail-add-btn").press()
         await pilot.pause()
+        assert "alias" in detail.visible_flags, detail.visible_flags
         row = next(row for row in detail._rows if row.flag == "alias")
         row._input.value = "test-alias"
         detail.query_one("#detail-apply").press()
@@ -192,7 +242,10 @@ async def test_collapse_shows_only_changed_arguments(tmp: Path) -> None:
         await pilot.pause()
         detail = app.query_one(ProfileDetail)
         # Collapsed by default: only the arguments already in the profile.
-        assert [row.flag for row in detail._rows] == ["port", "ctx-size"]
+        assert detail.visible_flags == ["port", "model", "ctx-size"]
+        # ... and only those rows are mounted. Building a widget for every one
+        # of the engine's ~270 flags is what made switching builds crawl.
+        assert len(detail._rows) == 3, [row.flag for row in detail._rows]
         detail.query_one("#detail-toggle", Button).press()
         await pilot.pause()
         await asyncio.sleep(0.1)
@@ -200,17 +253,26 @@ async def test_collapse_shows_only_changed_arguments(tmp: Path) -> None:
         gpu = next(row for row in detail._rows if row.flag == "gpu-layers")
         ctx = next(row for row in detail._rows if row.flag == "ctx-size")
         port = next(row for row in detail._rows if row.flag == "port")
+        rows_before = list(detail._rows)
         print("expanded rows:", len(detail._rows))
         assert gpu.display and ctx.display and port.display
+        print("expanded visible:", detail.visible_flags)
+        assert detail.visible_flags[0] == "port"
+        assert {"ctx-size", "gpu-layers"} <= set(detail.visible_flags)
         detail.query_one("#detail-toggle", Button).press()
         await pilot.pause()
         print("collapsed:", gpu.display, ctx.display, port.display)
         assert not gpu.display, "empty parameter must be hidden"
         assert ctx.display and port.display
+        # Collapsing must only hide rows, not rebuild them: rebuilding was what
+        # froze the pane for ~200 ms in both directions.
+        assert detail._rows == rows_before, "expand/collapse must reuse the rows"
+        assert detail.visible_flags == ["port", "model", "ctx-size"]
     print("collapse ok")
 
 
 async def test_command_section_and_copy(tmp: Path) -> None:
+    """The command pane is a live, editable preview under all the parameters."""
     app = SwitcherApp()
     app.config = Config(builds=[fake_build(tmp)])
     async with app.run_test(size=(140, 40)) as pilot:
@@ -218,19 +280,91 @@ async def test_command_section_and_copy(tmp: Path) -> None:
         app._reload_builds()
         await pilot.pause()
         detail = app.query_one(ProfileDetail)
-        command = detail.query_one("#detail-command", Static)
-        assert not command.display
-        detail.query_one("#detail-command-toggle", Button).press()
-        await pilot.pause()
-        text = str(command.render())
+        command = detail.query_one("#detail-command", TextArea)
+        # Always visible: it is the preview, not something behind a toggle.
+        assert command.display
+        text = command.text
         print("command:", text)
-        assert command.display and "--ctx-size" in text
+        assert "--ctx-size" in text, text
         copied: list[str] = []
         app.copy_to_clipboard = lambda text: copied.append(text)  # type: ignore[method-assign]
         detail.query_one("#detail-copy", Button).press()
         await pilot.pause()
         assert copied and "--ctx-size" in copied[0], copied
     print("command section ok")
+
+
+async def test_extra_flags_are_typed_into_the_command(tmp: Path) -> None:
+    """The preview is also the free-text field: typing appends flags to the run."""
+    app = SwitcherApp()
+    app.config = Config(builds=[fake_build(tmp)])
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app._reload_builds()
+        await pilot.pause()
+        detail = app.query_one(ProfileDetail)
+        command = detail.query_one("#detail-command", TextArea)
+        assert "--ctx-size" in command.text
+        assert "--host 0.0.0.0" not in command.text
+
+        # Append by hand, as a user would.
+        command.text = command.text + " --host 0.0.0.0"
+        await pilot.pause()
+        assert "--host" in detail._command_text(), detail._command_text()
+        detail.query_one("#detail-apply").press()
+        await pilot.pause()
+        saved = app.config.builds[0].profiles[0].command
+        print("saved command:", saved)
+        assert "--host 0.0.0.0" in saved and "--ctx-size" in saved
+
+        # Editing a row keeps the hand-written tail and refreshes the preview.
+        row = next(row for row in detail._rows if row.flag == "ctx-size")
+        row._input.value = "4096"
+        detail._refresh_command_field()
+        await pilot.pause()
+        assert "--ctx-size 4096" in command.text, command.text
+        assert "--host 0.0.0.0" in command.text, command.text
+
+        # The tail belongs to the profile, not the pane: reloading starts clean.
+        assert detail._extra == ["--host", "0.0.0.0"], detail._extra
+        detail._extra_owner = None
+        detail.load(detail._build, detail._build.profiles[0])
+        await pilot.pause()
+        assert detail._extra == [], detail._extra
+    print("extra flags in the command ok")
+
+
+async def test_pasted_quoted_value_is_clean_and_stable(tmp: Path) -> None:
+    """Explorer's "Copy as path" is quoted; the app must not store the quotes.
+
+    A quoted value used to be quoted again on every save (`\\"` -> `\\\\\\"`),
+    and the mismatched preview leaked `--port`/`--log-file` into the profile.
+    """
+    app = SwitcherApp()
+    build = fake_build(tmp, f"--mmproj {tmp / 'old.gguf'}")
+    app.config = Config(builds=[build])
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app._reload_builds()
+        await pilot.pause()
+        detail = app.query_one(ProfileDetail)
+        spaced = tmp / "my model.gguf"
+        row = next(row for row in detail._rows if row.flag == "mmproj")
+        row._input.value = f'"{spaced}"'
+        detail.query_one("#detail-apply").press()
+        await pilot.pause()
+        profile = app.config.builds[0].profiles[0]
+        first = profile.command
+        print("saved after paste:", first)
+        assert f'--mmproj "{spaced}"' in first, first
+        assert '\\"' not in first, first
+        assert "--port" not in first and "--log-file" not in first, first
+
+        # Saving again (no edits) must be a no-op, not another escape layer.
+        detail.query_one("#detail-apply").press()
+        await pilot.pause()
+        assert profile.command == first, (first, profile.command)
+    print("quoted value stable ok")
 
 
 async def test_port_is_a_parameter(tmp: Path) -> None:
@@ -279,10 +413,63 @@ async def test_strata_has_one_model_choice(tmp: Path) -> None:
         app._reload_builds()
         await pilot.pause()
         detail = app.query_one(ProfileDetail)
-        assert not detail.query_one("#detail-model-box").display
+        assert not detail.query("#detail-model")
         assert detail.query_one("#detail-config-box").display
         assert not any(row.flag == "model" for row in detail._rows)
     print("strata single model choice ok")
+
+
+async def test_sort_toggle_orders_flags_and_favorites(tmp: Path) -> None:
+    """The sort button next to `collapse` switches parsed order <-> alphabetical.
+
+    Favorites stay in their own group at the top; in alphabetical mode each
+    group is sorted by name, in parsed mode the engine's `--help` order wins.
+    """
+    app = SwitcherApp()
+    app.config = Config(
+        builds=[fake_build(tmp, "--ctx-size 8192 --jinja")],
+        favorites={"llama.cpp": ["jinja", "ctx-size"]},
+    )
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app._reload_builds()
+        await pilot.pause()
+        detail = app.query_one(ProfileDetail)
+        sort_button = detail.query_one("#detail-sort", Button)
+
+        def flags() -> list[str]:
+            return detail.visible_flags
+
+        assert str(sort_button.label) == "sort: parsed", sort_button.label
+        assert flags() == ["port", "jinja", "ctx-size", "model"], flags()
+
+        sort_button.press()
+        await pilot.pause()
+        assert str(sort_button.label) == "sort: a-z", sort_button.label
+        # Favorites first, alphabetical inside each group.
+        assert flags() == ["port", "ctx-size", "jinja", "model"], flags()
+
+        detail.query_one("#detail-toggle", Button).press()
+        await pilot.pause()
+        await asyncio.sleep(0.1)
+        await pilot.pause()
+        expanded = flags()
+        favorites = ["ctx-size", "jinja"]
+        assert expanded[:2] == ["port", "ctx-size"], expanded[:3]
+        assert "jinja" in expanded[:3], expanded[:4]
+        assert expanded[3:] == sorted(expanded[3:]), "plain flags sorted A-Z"
+        assert set(favorites).issubset(set(expanded))
+
+        sort_button.press()
+        await pilot.pause()
+        await asyncio.sleep(0.1)
+        await pilot.pause()
+        assert str(sort_button.label) == "sort: parsed", sort_button.label
+        # Parsed order groups favorites first, then follows the engine's order.
+        parsed = flags()
+        assert parsed[:3] == ["port", "jinja", "ctx-size"], parsed[:4]
+        assert sorted(parsed) == sorted(expanded), "toggling must not lose flags"
+        print("sort toggle ok:", parsed[:4], "->", len(parsed), "flags")
 
 
 async def test_favorite_flags_move_to_the_top(tmp: Path) -> None:
@@ -300,8 +487,8 @@ async def test_favorite_flags_move_to_the_top(tmp: Path) -> None:
         await pilot.pause()
         print("favorites:", app.config.favorites)
         assert app.config.favorites.get("llama.cpp") == ["jinja"]
-        assert [row.flag for row in detail._rows] == ["port", "jinja", "ctx-size"]
-        first_plain = next(row for row in detail._rows if row.flag == "ctx-size")
+        assert detail.visible_flags == ["port", "jinja", "model", "ctx-size"]
+        first_plain = next(row for row in detail._rows if row.flag == "model")
         assert first_plain.styles.margin.top == 1, "blank line before the plain group"
     print("favorite flags ok")
 
@@ -317,11 +504,11 @@ async def test_favorites_keep_order_and_stay_visible(tmp: Path) -> None:
         app._reload_builds()
         await pilot.pause()
         detail = app.query_one(ProfileDetail)
-        collapsed = [row.flag for row in detail._rows]
+        collapsed = detail.visible_flags
         print("collapsed favorite rows:", collapsed)
         assert collapsed[:3] == ["port", "gpu-layers", "flash-attn"], collapsed
         fav_row = next(row for row in detail._rows if row.flag == "gpu-layers")
-        plain_row = next(row for row in detail._rows if row.flag == "ctx-size")
+        plain_row = next(row for row in detail._rows if row.flag == "model")
         assert float(fav_row._fav_button.styles.opacity) == 1, "favorite star is always shown"
         assert float(plain_row._fav_button.styles.opacity) == 0, "non-favorite star waits for hover"
         assert plain_row.styles.margin.top == 1, "blank line before the plain group"
@@ -330,16 +517,15 @@ async def test_favorites_keep_order_and_stay_visible(tmp: Path) -> None:
         await pilot.pause()
         await asyncio.sleep(0.1)
         await pilot.pause()
-        expanded = [row.flag for row in detail._rows]
+        expanded = detail.visible_flags
         print("expanded favorite rows:", expanded[:3])
         assert expanded[:3] == ["port", "gpu-layers", "flash-attn"], expanded
         # The stored order wins over the engine's spec order after a rebuild.
         app.config.favorites["llama.cpp"] = ["flash-attn", "gpu-layers"]
-        detail._expanded_once = False
         detail._collapsed = True
         detail.load(detail._build, detail._profile)
         await pilot.pause()
-        reordered = [row.flag for row in detail._rows]
+        reordered = detail.visible_flags
         print("reordered favorite rows:", reordered[:3])
         assert reordered[:3] == ["port", "flash-attn", "gpu-layers"], reordered
     print("favorite order and visibility ok")
@@ -377,6 +563,29 @@ async def test_star_is_clickable_without_hover(tmp: Path) -> None:
     print("star clickable without hover ok")
 
 
+async def test_argument_path_button_opens_a_picker(tmp: Path) -> None:
+    """Every string argument has a button that inserts any path."""
+    app = SwitcherApp()
+    app.config = Config(builds=[fake_build(tmp)])
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app._reload_builds()
+        await pilot.pause()
+        detail = app.query_one(ProfileDetail)
+        row = next(row for row in detail._rows if row.flag == "model")
+        assert row._pick_button is not None
+        row._pick_button.press()
+        await pilot.pause()
+        picker = app.screen
+        assert isinstance(picker, PathPicker), picker
+        picked = str(tmp / "picked model.gguf")
+        picker.query_one("#picker-input", Input).value = picked
+        picker.query_one("#picker-use", Button).press()
+        await pilot.pause()
+        assert row._input.value == picked, row._input.value
+    print("argument path picker ok")
+
+
 async def test_selection_switches_the_detail(tmp: Path) -> None:
     app = SwitcherApp()
     build = fake_build(tmp)
@@ -392,26 +601,69 @@ async def test_selection_switches_the_detail(tmp: Path) -> None:
         await pilot.pause()
         detail = app.query_one(ProfileDetail)
         assert detail.query_one("#detail-name", Input).value == "p2"
-        assert [row.flag for row in detail._rows][:2] == ["port", "ctx-size"]
-        assert detail.query_one("#detail-model", Select).value == model_path(tmp, "b")
+        assert detail.visible_flags[:3] == ["port", "model", "ctx-size"]
+        model = next(row for row in detail._rows if row.flag == "model")
+        assert model._input.value == model_path(tmp, "b")
     print("detail selection ok")
+
+
+async def test_row_edit_refreshes_preview_before_next_field_keystroke(tmp: Path) -> None:
+    """Editing a row must repaint the preview, or the next field edit corrupts it.
+
+    With a stale preview, typing into the command field diffed against the old
+    prefix and adopted the whole generated command as a hand-written tail, so the
+    profile was saved with the flag twice.
+    """
+    app = SwitcherApp()
+    app.config = Config(builds=[fake_build(tmp)])
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app._reload_builds()
+        await pilot.pause()
+        detail = app.query_one(ProfileDetail)
+        command = detail.query_one("#detail-command", TextArea)
+
+        row = next(row for row in detail._rows if row.flag == "ctx-size")
+        row._input.value = "16384"
+        # The debounced repaint needs a real tick.
+        await asyncio.sleep(0.2)
+        await pilot.pause()
+        assert "--ctx-size 16384" in command.text, command.text
+
+        # A keystroke in the field now only adds the tail; no duplicated flags.
+        command.text = command.text + " --jinja"
+        await pilot.pause()
+        detail.query_one("#detail-apply").press()
+        await pilot.pause()
+        saved = app.config.builds[0].profiles[0].command
+        print("saved:", saved)
+        assert saved.count("--ctx-size") == 1, saved
+        assert "--ctx-size 16384" in saved, saved
+        assert "--jinja" in saved, saved
+    print("row edit refreshes preview ok")
 
 
 async def main(tmp: Path) -> None:
     await test_fields_follow_the_command(tmp / "a")
     await test_inputs_accept_typing(tmp / "a2")
-    await test_bool_checkbox_toggles(tmp / "a3")
+    await test_bool_input_toggles(tmp / "a3")
+    await test_optional_value_flag_keeps_its_value(tmp / "a3b")
     await test_apply_keeps_typed_arguments(tmp / "b")
     await test_add_parameter_from_the_engine_list(tmp / "c")
     await test_collapse_shows_only_changed_arguments(tmp / "c2")
     await test_command_section_and_copy(tmp / "c3")
+    await test_extra_flags_are_typed_into_the_command(tmp / "c3b")
+    await test_pasted_quoted_value_is_clean_and_stable(tmp / "c3c")
     await test_port_is_a_parameter(tmp / "c4")
     await test_external_server_shows_stop_and_can_be_stopped(tmp / "d")
     await test_strata_has_one_model_choice(tmp / "d2")
+    await test_sort_toggle_orders_flags_and_favorites(tmp / "d2b")
     await test_favorite_flags_move_to_the_top(tmp / "d3")
     await test_favorites_keep_order_and_stay_visible(tmp / "d4")
     await test_star_is_clickable_without_hover(tmp / "d5")
+    await test_argument_path_button_opens_a_picker(tmp / "d6")
     await test_selection_switches_the_detail(tmp / "e")
+    await test_row_edit_refreshes_preview_before_next_field_keystroke(tmp / "e2")
 
 
 if __name__ == "__main__":

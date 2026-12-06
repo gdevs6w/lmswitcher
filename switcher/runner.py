@@ -75,8 +75,17 @@ def _needs_config(engine: Engine) -> bool:
 
 
 def _takes_engine_args(engine: Engine) -> bool:
-    """Does the wrapper template pass `{args}` on to the engine?"""
-    return _wrapper_present(engine) and engine.takes_engine_args
+    """Do the engine's own flags reach it as argv?
+
+    `takes_engine_args` describes an engine that is *started by a wrapper*: the
+    wrapper template decides where `{args}` goes. Started directly the engine
+    gets its flags on the command line by definition, so the wrapper's rule must
+    not leak into the direct run (strata without its launcher used to drop
+    `--port` exactly that way).
+    """
+    if not _wrapper_present(engine):
+        return True
+    return engine.takes_engine_args
 
 
 def plan(build: Build, profile: Profile) -> tuple[Engine | None, LaunchSpec]:
@@ -91,26 +100,40 @@ def plan(build: Build, profile: Profile) -> tuple[Engine | None, LaunchSpec]:
 
 
 def engine_flag_problems(engine: Engine, spec: LaunchSpec, profile: Profile) -> list[str]:
-    """Warn when a wrapper cannot receive the engine flags the profile asks for.
+    """Warn when the engine cannot take the flags the profile asks for.
 
-    The strata wrapper parses its own command line strictly and starts the
-    engine from its run config, so `--max-context` passed to it is an
-    "unrecognized arguments" error, not an engine option.
+    A wrapper-script engine (strata) parses its own command line strictly and
+    starts the engine from its run config, so `--max-context` passed to it is an
+    "unrecognized arguments" error, not an engine option. Port is the same
+    mistake in the other direction: the HTTP API belongs to the wrapper, so the
+    bare engine cannot listen on it.
     """
-    if not _wrapper_present(engine) or _takes_engine_args(engine):
-        return []
-    tokens = engine_flags(engine, spec.args)
-    if not tokens:
-        return []
-    flags = [flag for flag, _ in iter_flags(tokens)]
-    names = ", ".join("--" + flag for flag in flags)
-    hint = ""
-    if profile.config:
-        hint = "; add them to the run config's user_args (press w in the TUI)"
-    return [
-        f"{names}: {engine.family} starts from its run config, "
-        f"so the wrapper will not receive them{hint}"
-    ]
+    if not _takes_engine_args(engine):
+        tokens = engine_flags(engine, spec.args)
+        if tokens:
+            flags = [flag for flag, _ in iter_flags(tokens)]
+            names = ", ".join("--" + flag for flag in flags)
+            if not _wrapper_present(engine):
+                return [
+                    f"{names}: {engine.family} starts from its run config, and its "
+                    f"launcher was not found under this build"
+                ]
+            hint = ""
+            if profile.config:
+                hint = "; add them to the run config's user_args (press w in the TUI)"
+            return [
+                f"{names}: {engine.family} starts from its run config, "
+                f"so the wrapper will not receive them{hint}"
+            ]
+    # `--port` is the address of the HTTP API, which only a wrapper provides.
+    # Passing it to the bare engine is wrong; refusing it in the profile is
+    # clearer than silently accepting it and having nothing answer on the port.
+    if not _wrapper_present(engine) and port_of(spec):
+        return [
+            f"--port: {engine.family} started directly exposes no HTTP API here; "
+            f"run it through its launcher to serve on a port"
+        ]
+    return []
 
 
 def effective_port(spec: LaunchSpec, profile: Profile) -> int:
