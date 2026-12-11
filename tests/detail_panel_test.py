@@ -572,7 +572,7 @@ async def test_star_is_clickable_without_hover(tmp: Path) -> None:
 
 
 async def test_argument_path_button_opens_a_picker(tmp: Path) -> None:
-    """Every string argument has a button that inserts any path."""
+    """Only path arguments get the `…` browser; numbers/bools do not."""
     app = SwitcherApp()
     app.config = Config(builds=[fake_build(tmp)])
     async with app.run_test(size=(140, 40)) as pilot:
@@ -580,8 +580,11 @@ async def test_argument_path_button_opens_a_picker(tmp: Path) -> None:
         app._reload_builds()
         await pilot.pause()
         detail = app.query_one(ProfileDetail)
-        row = next(row for row in detail._rows if row.flag == "model")
-        assert row._pick_button is not None
+        rows = {row.flag: row for row in detail._rows}
+        assert rows["model"]._pick_button is not None
+        assert rows["model"]._pick_button.display
+        assert not rows["ctx-size"]._pick_button.display, "int flag must not browse"
+        row = rows["model"]
         row._pick_button.press()
         await pilot.pause()
         picker = app.screen

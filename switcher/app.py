@@ -887,35 +887,72 @@ class ProfileForm(ModalScreen[Profile | None]):
 
 
 class PathPicker(ModalScreen[str | None]):
-    """Pick one of the known models, or paste any path by hand."""
+    """Browse folders and files, or type any path by hand.
+
+    Opens in the folder of the current value. Zooming into a folder is not the
+    same as picking it: Enter opens the folder under the cursor, while ``Use``
+    accepts whatever path is typed (a folder, a file, or a path yet to exist).
+    """
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
     CSS = """
     #picker-dialog { width: 84; height: 70%; padding: 1 2; background: $surface; }
+    #picker-cwd { height: 1; padding: 0 1; }
     #picker-options { height: 1fr; border: none; background: transparent; }
     #picker-options > .option-list--option-highlighted {
         background: $primary; color: $text;
     }
     """
 
+    #: Cap on entries listed for one folder, so a huge model dir stays snappy.
+    MAX_ENTRIES = 500
+
     def __init__(self, current: str = "", models: list[ModelFile] | None = None) -> None:
         super().__init__()
         self._current = current
         self._models = models or []
         self._done = False
+        self._cwd = self._start_dir(current)
+        #: (kind, path, label); option ids are indices into this list.
+        self._entries: list[tuple[str, str, str]] = []
+
+    @staticmethod
+    def _clean(raw: str) -> str:
+        return unquote(raw.strip())
+
+    @classmethod
+    def _start_dir(cls, current: str) -> Path:
+        """Open the folder of the current value, not an unrelated one."""
+        raw = cls._clean(current)
+        if raw:
+            try:
+                path = Path(raw).expanduser()
+                if path.is_dir():
+                    return path
+                if path.parent.is_dir():
+                    return path.parent
+            except (OSError, ValueError):
+                pass
+        return Path.home()
+
+    @staticmethod
+    def _parent_dir(path: Path) -> Path | None:
+        parent = path.parent
+        return None if parent == path else parent
 
     def compose(self) -> ComposeResult:
         with Vertical(id="picker-dialog"):
-            yield Label("path", classes="dialog-label")
+            yield Label("pick a path", classes="dialog-label")
             yield Input(
                 value=self._current,
-                placeholder="paste any path or pick a model below",
+                placeholder="type a path, or browse below",
                 id="picker-input",
             )
+            yield Static("", id="picker-cwd", classes="dialog-hint")
             yield OptionList(id="picker-options")
             yield Static(
-                "known models are listed above; the field accepts any path",
+                "enter opens a folder · use picks the typed path · type to filter",
                 classes="dialog-hint",
             )
             with Horizontal(classes="dialog-buttons"):
@@ -923,31 +960,137 @@ class PathPicker(ModalScreen[str | None]):
                 yield Button("Cancel", id="picker-cancel")
 
     def on_mount(self) -> None:
-        options = self.query_one("#picker-options", OptionList)
-        options.add_options(
-            [Option(model.label(), id=model.path) for model in self._models]
-        )
-        self.query_one("#picker-input", Input).focus()
+        self._render_entries()
+        field = self.query_one("#picker-input", Input)
+        field.focus()
+        field.cursor_position = len(field.value)
+
+    def _render_entries(self, query: str = "") -> None:
+        with contextlib.suppress(NoMatches):
+            self.query_one("#picker-cwd", Static).update(
+                f"browsing: {escape(str(self._cwd))}"
+            )
+
+        entries: list[tuple[str, str, str]] = []
+        parent = self._parent_dir(self._cwd)
+        if parent is not None:
+            entries.append(("parent", str(parent), ".."))
+
+        dirs: list[Path] = []
+        files: list[Path] = []
+        try:
+            children = sorted(self._cwd.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            children = []
+        for child in children:
+            if child.name.startswith("."):
+                continue
+            try:
+                if child.is_dir():
+                    dirs.append(child)
+                elif child.is_file():
+                    files.append(child)
+            except OSError:
+                continue
+        for folder in dirs[: self.MAX_ENTRIES]:
+            entries.append(("dir", str(folder), f"{folder.name}/"))
+        room = max(0, self.MAX_ENTRIES - len(entries))
+        for file in files[:room]:
+            entries.append(("file", str(file), file.name))
+
+        seen = {path for _kind, path, _label in entries}
+        for model in self._models:
+            if len(entries) >= self.MAX_ENTRIES:
+                break
+            if model.path in seen:
+                continue
+            seen.add(model.path)
+            entries.append(("model", model.path, model.label()))
+
+        needle = query.strip().lower()
+        if needle:
+            entries = [
+                entry
+                for entry in entries
+                if needle in entry[1].lower() or needle in entry[2].lower()
+            ]
+
+        self._entries = entries
+        with contextlib.suppress(NoMatches):
+            options = self.query_one("#picker-options", OptionList)
+            options.clear_options()
+            options.add_options(
+                [
+                    Option(label, id=str(index))
+                    for index, (_kind, _path, label) in enumerate(entries)
+                ]
+            )
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "picker-input":
+            return
+        # A full path is navigation intent, not a filter: show the folder's
+        # contents instead of filtering them out by the path string.
+        raw = event.value.strip()
+        looks_like_path = "/" in raw or "\\" in raw or (len(raw) > 1 and raw[1] == ":")
+        self._render_entries("" if looks_like_path else raw)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        self._close(event.option.id)
+        try:
+            index = int(event.option.id or "")
+        except ValueError:
+            return
+        if not 0 <= index < len(self._entries):
+            return
+        kind, path, _label = self._entries[index]
+        if kind in ("dir", "parent"):
+            self._navigate(Path(path))
+            return
+        # A file or model only fills the field. `Use` confirms it, so a stray
+        # click never closes the picker with the wrong path.
+        field = self.query_one("#picker-input", Input)
+        field.value = path
+        field.cursor_position = len(path)
+        field.focus()
+
+    def _navigate(self, folder: Path) -> None:
+        self._cwd = folder
+        field = self.query_one("#picker-input", Input)
+        field.value = str(folder)
+        self._render_entries()
+        field.focus()
+
+    def _typed(self) -> str:
+        return self._clean(self.query_one("#picker-input", Input).value)
 
     def on_input_submitted(self) -> None:
-        self._submit()
+        raw = self._typed()
+        if not raw:
+            self.notify("Path is required", severity="error")
+            return
+        try:
+            target = Path(raw).expanduser()
+        except (OSError, ValueError):
+            self._close(raw)
+            return
+        if target.is_dir():
+            self._navigate(target)
+            return
+        self._close(str(target))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "picker-cancel":
             self._close(None)
             return
-        self._submit()
-
-    def _submit(self) -> None:
-        path = unquote(self.query_one("#picker-input", Input).value.strip())
-        if not path:
+        raw = self._typed()
+        if not raw:
             self.notify("Path is required", severity="error")
             return
-        self._close(path)
+        try:
+            self._close(str(Path(raw).expanduser()))
+        except (OSError, ValueError):
+            self._close(raw)
 
     def _close(self, result: str | None) -> None:
         if self._done or not self.is_attached:
@@ -1015,10 +1158,16 @@ class ParamRow(Horizontal):
             compact=True,
         )
         yield self._input
+        # Mounted for every row (the pool re-binds rows), shown only when the
+        # flag's declared type is a path: int/float/bool have nothing to browse.
         self._pick_button = Button("…", classes="param-pick", tooltip="Pick a path")
         self._pick_button.active_effect_duration = 0
+        self._pick_button.display = self._takes_path()
         yield self._pick_button
         self._refresh_tools()
+
+    def _takes_path(self) -> bool:
+        return self.spec.kind == "value" and self.spec.value_type == "path"
 
     @staticmethod
     def _is_off(value: str | None) -> bool:
@@ -1122,6 +1271,8 @@ class ParamRow(Horizontal):
                 self._input.value = display
         if self._fav_button is not None:
             self._fav_button.display = not setting
+        if self._pick_button is not None:
+            self._pick_button.display = self._takes_path()
         self.set_favorite(favorite)
 
     def is_changed(self) -> bool:
