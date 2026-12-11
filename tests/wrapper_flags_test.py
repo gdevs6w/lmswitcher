@@ -15,7 +15,6 @@ from switcher.wrapper import (  # noqa: E402
     engine_flags,
     merge_user_args,
     set_engine_args,
-    unapplied_flags,
 )
 
 
@@ -115,17 +114,6 @@ def test_llama_cpp_takes_args_directly(tmp: Path) -> None:
     print("plain engine ok")
 
 
-def test_unapplied_flags(tmp: Path) -> None:
-    root = make_tree(tmp / "poly")
-    build = Build(name="poly", path=str(root), binary="strata-poly.exe", engine="strata")
-    profile = Profile(name="p", command="--max-context 70000 --port 9000")
-    engine, spec = plan(build, profile)
-    flags = unapplied_flags(engine, spec.args)
-    print("unapplied:", flags)
-    assert flags == ["max-context"], flags
-    print("unapplied ok")
-
-
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
@@ -135,5 +123,4 @@ if __name__ == "__main__":
         test_user_args_replace_same_flag(tmp / "d")
         test_missing_config_is_not_written(tmp / "e")
         test_llama_cpp_takes_args_directly(tmp / "f")
-        test_unapplied_flags(tmp / "g")
     print("all ok")

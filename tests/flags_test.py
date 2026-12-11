@@ -212,9 +212,6 @@ def test_engine_from_binary(tmp: Path) -> None:
     script = make_fake_binary(tmp)
     engine = load_engine(engine_spec("llama.cpp"), str(tmp), script.name)
     assert engine is not None
-    # A real `llama-server` would answer --help; this fixture cannot, so the
-    # seed is the fallback, which is exactly the documented behaviour.
-    assert engine.source in ("help", "seed"), engine.source
     assert engine.supports("ctx-size")
     assert not engine.supports("definitely-not-a-flag")
     assert engine.version == "4723", engine.version
@@ -262,6 +259,19 @@ def test_starter_adds_log_file(tmp: Path) -> None:
     assert preview == cmd, (preview, cmd)
     assert problems == [], problems
     print("starter log file ok")
+
+
+def test_direct_run_keeps_log_on_console(tmp: Path) -> None:
+    """An attached run must not redirect the engine away from the terminal."""
+    script = make_fake_binary(tmp)
+    build = Build(name="fake", path=str(script), binary=script.name, engine="llama.cpp")
+    profile = Profile(name="p", command=f"--model {tmp / 'a.gguf'}", port=9093)
+    server = ServerProcess(build, profile)
+    cmd = server.command(log_to_file=False)
+    print("direct argv:", cmd[-2:])
+    assert "--log-file" not in cmd, cmd
+    assert server.log_file is None, server.log_file
+    print("direct run keeps log on console ok")
 
 
 def test_profile_log_file_wins(tmp: Path) -> None:
@@ -321,6 +331,7 @@ if __name__ == "__main__":
         test_engine_from_binary(tmp)
         test_plan_and_preview(tmp)
         test_starter_adds_log_file(tmp)
+        test_direct_run_keeps_log_on_console(tmp)
         test_profile_log_file_wins(tmp)
         test_alias_command_works(tmp)
         test_unknown_flag_blocks_start(tmp)

@@ -45,12 +45,48 @@ def _pick(directory: Path, names: tuple[str, ...]) -> Path | None:
     return None
 
 
+def _with_exe(candidate: Path) -> list[Path]:
+    if candidate.suffix.lower() == ".exe":
+        return [candidate]
+    return [candidate, candidate.with_name(candidate.name + ".exe")]
+
+
+def _resolve_relative(root: Path, binary: str) -> Path | None:
+    """`binary` as a path inside the engine folder (`build/bin/llama-server`)."""
+    rel = Path(binary.replace("\\", "/"))
+    for candidate in _with_exe(root / rel):
+        if candidate.is_file() and is_executable(candidate):
+            return candidate
+    return None
+
+
 def resolve_binary(path: str, binary: str) -> Path | None:
+    """Locate a build's server executable.
+
+    `binary` may be a bare name (`llama-server`) or, in the "engine is a folder"
+    layout, a path relative to that folder (`build/bin/llama-server.exe`). An
+    absolute path is honoured too. A bare name still falls back to the recursive
+    search, so configs written before the folder layout keep working.
+    """
     root = Path(path).expanduser()
     if not binary:
         return root if root.is_file() else None
     if root.is_file():
         return root
+
+    raw = Path(binary.replace("\\", "/")).expanduser()
+    if raw.is_absolute():
+        for candidate in _with_exe(raw):
+            if candidate.is_file() and is_executable(candidate):
+                return candidate
+        return None
+    if raw.parent != Path("."):
+        found = _resolve_relative(root, binary)
+        if found is not None:
+            return found
+        # Not where the config said: still allow finding the same basename.
+        binary = raw.name
+
     if not root.is_dir():
         return None
 
@@ -92,6 +128,9 @@ def list_binaries(path: str) -> list[str]:
     `strata-q4-lite.exe`), and which one is the server is not something a name
     heuristic can decide. Listing the real files lets the user choose instead
     of silently taking the first match.
+
+    Results are paths relative to the build folder: a flat folder yields bare
+    names (`llama-server.exe`), a CMake checkout yields `build/bin/...`.
     """
     root = Path(path).expanduser()
     if root.is_file():
@@ -120,7 +159,10 @@ def list_binaries(path: str) -> list[str]:
                     if entry.is_file(follow_symlinks=False) and is_executable(
                         Path(entry.path)
                     ):
-                        found.add(entry.name)
+                        try:
+                            found.add(str(Path(entry.path).relative_to(root)))
+                        except ValueError:
+                            found.add(entry.name)
                     elif depth < 2 and entry.is_dir(follow_symlinks=False):
                         child = Path(entry.path)
                         if child not in scanned:
@@ -136,8 +178,20 @@ def discover(path: str) -> tuple[str, str] | None:
     return discover_with(path, (default_binary(),))
 
 
+def _relative_to_root(root: Path, found: Path) -> str:
+    try:
+        return str(found.relative_to(root))
+    except ValueError:
+        return found.name
+
+
 def discover_with(path: str, binary_names: tuple[str, ...]) -> tuple[str, str] | None:
-    """Find the first of `binary_names` (in order) under `path`."""
+    """Find the first of `binary_names` (in order) under `path`.
+
+    Returns the engine folder (the root the user gave) and the executable's
+    path relative to it, so a CMake checkout keeps `build/bin/llama-server.exe`
+    and a flat release folder stays `llama-server.exe`.
+    """
     root = Path(path).expanduser()
     if root.is_file():
         return str(root.parent), root.name
@@ -157,9 +211,9 @@ def discover_with(path: str, binary_names: tuple[str, ...]) -> tuple[str, str] |
             continue
         found = _pick(directory, names)
         if found is not None:
-            return str(directory), found.name
+            return str(root), _relative_to_root(root, found)
 
     hit = _scan(root, names)
     if hit is not None:
-        return str(hit.parent), hit.name
+        return str(root), _relative_to_root(root, hit)
     return None

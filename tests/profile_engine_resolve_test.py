@@ -56,7 +56,9 @@ async def main(tmp: Path) -> None:
         app.query_one("#build-list").index = 0
         await pilot.pause()
 
-        app.action_add_profile()
+        # The add action is inline now; open the form directly to check that an
+        # auto-detected build resolves to the wrapper engine.
+        app.push_screen(app._profile_form(build))
         await pilot.pause()
         form = app.screen
         # An auto-detected PolyStrata build must be recognized as the wrapper

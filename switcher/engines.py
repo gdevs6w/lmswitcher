@@ -88,7 +88,10 @@ class Engine:
     binary: Path | None = None
     specs: dict[str, FlagSpec] = field(default_factory=dict)
     version: str | None = None
-    source: str = "seed"
+    #: False when `--help` could not be read and `specs` is only the static
+    #: seed. Such a result must never be cached: it would pin the build to an
+    #: incomplete flag list, and every flag it lacks would look unsupported.
+    complete: bool = True
     health_path: str = "/health"
     command: str = DEFAULT_COMMAND
     wrapper_command: str = ""
@@ -104,8 +107,6 @@ class Engine:
     wrapper_flags: tuple[str, ...] = ()
     #: "http", "ready-file" or "none".
     health: str = "http"
-    #: Optional regex for one `--help` line; groups `flags` and `desc`.
-    help_regex: str = ""
     #: Root the build's paths are relative to (the engine checkout).
     root: Path | None = None
     #: Path pattern of the wrapper script, when the engine has one.
@@ -551,14 +552,14 @@ def _engine_from_spec(
     specs: dict[str, FlagSpec],
     *,
     version: str | None = None,
-    source: str = "seed",
+    complete: bool = True,
 ) -> Engine:
     return Engine(
         family=spec.family,
         binary=binary,
         specs=specs,
         version=version,
-        source=source,
+        complete=complete,
         health_path=spec.health_path,
         command=spec.command,
         wrapper_command=spec.wrapper_command,
@@ -568,7 +569,6 @@ def _engine_from_spec(
         takes_engine_args=spec.takes_engine_args,
         wrapper_flags=spec.wrapper_flags,
         health=spec.health,
-        help_regex=spec.help_regex,
         root=root,
         launcher=spec.launcher,
     )
@@ -594,10 +594,14 @@ def load_engine(
     recognized = explicit or _looks_like(spec, found, path)
 
     if parsed and any(marker in parsed for marker in spec.markers):
-        specs, source = merge_specs(seed, parsed), "help"
+        specs = merge_specs(seed, parsed)
+        complete = True
     elif recognized and seed:
-        # Recognizable engine whose help layout we don't understand: trust the seed.
-        specs, source = (merge_specs(seed, parsed), "help") if parsed else (seed, "seed")
+        # Recognizable engine whose help layout we don't understand: trust the
+        # seed for now. Mark it incomplete when `--help` produced nothing, so the
+        # next attempt re-probes instead of caching a truncated flag list.
+        specs = merge_specs(seed, parsed) if parsed else seed
+        complete = bool(parsed)
     else:
         # Unknown binary: do not pretend it is this engine.
         return None
@@ -609,7 +613,7 @@ def load_engine(
         root,
         specs,
         version=_version_from_files(found, spec),
-        source=source,
+        complete=complete,
     )
 
 
@@ -617,7 +621,7 @@ def load_engine(
 # on-disk cache (probing --help is not free)
 # --------------------------------------------------------------------------- #
 
-CACHE_VERSION = 7
+CACHE_VERSION = 9
 
 
 def cache_path() -> Path:
@@ -700,14 +704,14 @@ def load_engine_cached(
             root,
             {name: FlagSpec(**table) for name, table in entry["specs"].items()},
             version=entry.get("version"),
-            source=entry.get("source", "cache"),
         )
     engine = load_engine(spec, path, binary, explicit)
-    if engine is not None:
+    # Only a full flag list is worth reusing. A seed-only result (help failed)
+    # is served for this call but not persisted, so the next run probes again.
+    if engine is not None and engine.complete:
         cache[key] = {
             "specs": {name: _spec_to_table(s) for name, s in engine.specs.items()},
             "version": engine.version,
-            "source": engine.source,
         }
         _cache_save(cache)
     return engine

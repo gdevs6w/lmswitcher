@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import time
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -32,12 +31,17 @@ from textual.widgets.option_list import Option
 from .config import Build, Config, Profile, load_config, save_config
 from .consoles import APP_KEY, ConsolePanel, initial_tail
 from .discovery import discover, discover_with, list_binaries, resolve_binary
-from .drop import existing_paths, is_model_file, parse_dropped_paths
+from .drop import (
+    existing_paths,
+    is_command_paste,
+    is_model_file,
+    parse_command,
+    parse_dropped_paths,
+)
 from .engines import (
     AUTO_ENGINE,
     EngineSpec,
     all_engines,
-    config_port,
     describe_config,
     detect_engine,
     engine_choices,
@@ -49,7 +53,15 @@ from .engines import (
 from .flags import FlagSpec
 from .models import ModelFile, scan_all
 from .models_screen import ModelsScreen
-from .processes import RunningServer, check_engine_health, list_servers, stop_process
+from .processes import (
+    RunningServer,
+    arg_value,
+    check_engine_health,
+    list_servers,
+    profile_for_server,
+    profile_port,
+    stop_process,
+)
 from .processes_screen import ProcessesScreen
 from .runner import ServerProcess, build_argv, describe_command, plan, resolve_engine_spec
 from .spec import (
@@ -120,29 +132,41 @@ def _profile_detail(profile: Profile) -> str:
     return "  ".join(parts)
 
 
-def _arg_value(args: list[str], *flags: str) -> str | None:
-    """Value of `--flag value` or `--flag=value` in a token list."""
-    for index, token in enumerate(args):
-        if token in flags and index + 1 < len(args):
-            return args[index + 1]
-        for flag in flags:
-            if token.startswith(flag + "="):
-                return token.split("=", 1)[1]
-    return None
+def _port_from_args(args: list[str]) -> int | None:
+    """The `--port`/`-p` a pasted command carries, if any."""
+    raw = arg_value(args, "--port", "-p")
+    if raw is None:
+        return None
+    try:
+        port = int(raw)
+    except ValueError:
+        return None
+    return port if 0 < port < 65536 else None
 
 
-def _same_path(left: str | None, right: str | None) -> bool:
-    if not left or not right:
-        return False
-    return str(Path(left).expanduser()).lower() == str(Path(right).expanduser()).lower()
+def _profile_name_from_args(args: list[str]) -> str:
+    """A starting name from the pasted command: the model file, else `pasted`."""
+    model = arg_value(args, "--model", "-m", "--hf-file", "-hf")
+    if not model:
+        return ""
+    return Path(model).stem
 
 
-def _profile_port(profile: Profile) -> int:
-    if profile.port:
-        return profile.port
-    if profile.config:
-        return config_port(Path(profile.config)) or 0
-    return 0
+def _without_port(args: list[str]) -> list[str]:
+    """Drop `--port N`, `--port=N`, `-p N` and `-pN` (the profile stores it)."""
+    out: list[str] = []
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token in ("--port", "-p"):
+            index += 2
+            continue
+        if token.startswith("--port=") or (token.startswith("-p") and token[2:].isdigit()):
+            index += 1
+            continue
+        out.append(token)
+        index += 1
+    return out
 
 
 class SelectableList(ListView):
@@ -160,6 +184,67 @@ class SelectableList(ListView):
         super().__init__(*children, **kwargs)
         #: The `item_key` that should look selected; None means "use the index".
         self.selected_key: str | None = None
+        #: The rows this list intends to show, in order. Reconciling against this
+        #: instead of `self.children` is what makes rebuilds race-free: `clear()`
+        #: and `append()` only touch the DOM on the next tick, so two rebuilds in
+        #: one tick used to leave a duplicate set of rows. Here the intent is
+        #: tracked synchronously, so a second rebuild reuses what the first added.
+        self._sync_items: list[ListItem] = []
+
+    def reconcile(self, entries) -> list[ListItem]:
+        """Make the rows match `entries` = [(key, factory)] without a teardown.
+
+        Reuses an item when a row with the same key already exists, drops items
+        whose key is gone, and mounts only genuinely new ones. Deciding by the
+        remembered intent (`_sync_items`) rather than by `self.children` keeps a
+        rebuild idempotent even when a previous `clear()` has not been pruned yet.
+        """
+        pools: dict[object, list[ListItem]] = {}
+        for item in self._sync_items:
+            pools.setdefault(getattr(item, "_sync_key", None), []).append(item)
+
+        items: list[ListItem] = []
+        for key, factory in entries:
+            pool = pools.get(key) or []
+            if pool:
+                items.append(pool.pop(0))
+            else:
+                made = factory()
+                made._sync_key = key  # type: ignore[attr-defined]
+                items.append(made)
+
+        # Every item we did not carry over is dropped exactly once.
+        keep = {id(item) for item in items}
+        for item in self._sync_items:
+            if id(item) not in keep:
+                item.remove()
+
+        mounted = {id(item) for item in self._sync_items}
+        for index in range(len(items) - 1, -1, -1):
+            item = items[index]
+            if id(item) in mounted:
+                continue
+            if index == len(items) - 1:
+                self.mount(item)  # append at the end
+            else:
+                # Insert before the next row, which is already mounted (we walk
+                # backwards), so ordering never depends on stale child counts.
+                self.mount(item, before=items[index + 1])
+            mounted.add(id(item))
+
+        # A reused row can keep its key but change position (a build that moved
+        # into the running group). Restore the order without remounting.
+        for index, item in enumerate(items):
+            if item.parent is not self:
+                continue
+            siblings = [c for c in self.children if isinstance(c, ListItem)]
+            if index < len(siblings) and siblings[index] is item:
+                continue
+            if index + 1 < len(items) and items[index + 1].parent is self:
+                self.move_child(item, before=items[index + 1])
+
+        self._sync_items = items
+        return items
 
     def watch_index(self, old_index: int | None, new_index: int | None) -> None:
         super().watch_index(old_index, new_index)
@@ -250,6 +335,24 @@ def _shade(hex_colour: str, factor: float) -> str:
     red, green, blue = (int(value[i : i + 2], 16) for i in (0, 2, 4))
     scale = 1.0 - factor
     return f"#{int(red * scale):02x}{int(green * scale):02x}{int(blue * scale):02x}"
+
+
+def _engine_and_relative(root: Path, found: Path) -> tuple[str, str]:
+    """The engine folder and the executable's path relative to it.
+
+    A build is a folder. `root` is that folder as the user gave it; `found` is
+    the executable inside it. When the two are unrelated (an absolute binary
+    outside the folder) fall back to the binary's own folder, so the pair still
+    describes a runnable build.
+    """
+    root = root.expanduser()
+    if root.is_file():
+        root = root.parent
+    try:
+        rel = found.relative_to(root)
+        return str(root), str(rel)
+    except ValueError:
+        return str(found.parent), found.name
 
 
 def _tag_markup(tag: str) -> str:
@@ -348,7 +451,7 @@ class BuildForm(ModalScreen[Build | None]):
         self._update_preview()
 
     def _ordered_binaries(self, path: str, engine: str) -> list[str]:
-        """Found executables, with the engine's likely servers first."""
+        """Found executables (relative to the folder), engine servers first."""
         names = list_binaries(path)
         spec = engine_spec(engine) if engine != AUTO_ENGINE else None
         preferred = (
@@ -357,13 +460,16 @@ class BuildForm(ModalScreen[Build | None]):
             else []
         )
 
-        def key(name: str) -> tuple[int, int, str]:
-            stem = name.lower().removesuffix(".exe")
+        def key(name: str) -> tuple[int, int, int, str]:
+            rel = Path(name)
+            stem = rel.name.lower().removesuffix(".exe")
+            # A flat folder (no subdirectory) sorts before nested candidates.
+            depth = len(rel.parts) - 1
             if stem in preferred:
-                return (0, preferred.index(stem), stem)
+                return (0, preferred.index(stem), depth, stem)
             if "server" in stem:
-                return (1, 0, stem)
-            return (2, 0, stem)
+                return (1, 0, depth, stem)
+            return (2, 0, depth, stem)
 
         return sorted(names, key=key)
 
@@ -412,22 +518,23 @@ class BuildForm(ModalScreen[Build | None]):
     def _discover_for(
         self, raw_path: str, engine: str, binary: str = ""
     ) -> tuple[str, str] | None:
+        root = Path(raw_path).expanduser()
         if binary:
             found = resolve_binary(raw_path, binary)
             if found is None:
                 return None
-            return str(found.parent), found.name
+            return _engine_and_relative(root, found)
         spec = engine_spec(engine) if engine != AUTO_ENGINE else detect_engine(raw_path)
         if spec is not None and spec.has_wrapper:
             # Wrapper engines are recognized by their script; the engine binary
             # is optional (a `strata` shell script in bin/ is not one).
             hit = find_launcher_for(raw_path, spec)
             if hit is not None:
-                _script, root = hit
-                binary = find_binary(spec, str(root), None)
-                if binary is not None:
-                    return str(root), binary.name
-                return str(root), ""
+                _script, wrapper_root = hit
+                binary_path = find_binary(spec, str(wrapper_root), None)
+                if binary_path is not None:
+                    return _engine_and_relative(root, binary_path)
+                return str(wrapper_root), ""
         if spec is None:
             return discover(raw_path)
         return discover_with(raw_path, spec.binaries)
@@ -529,9 +636,18 @@ class ProfileForm(ModalScreen[Profile | None]):
         build: Build | None = None,
         profile: Profile | None = None,
         clone: bool = False,
+        *,
+        initial_command: str = "",
+        initial_name: str = "",
+        initial_port: int | None = None,
     ) -> None:
         super().__init__()
         self._done = False
+        #: A command pasted from outside: pre-fill the fields instead of asking
+        #: the user to retype every flag. Only used when adding a new profile.
+        self._initial_command = initial_command
+        self._initial_name = initial_name
+        self._initial_port = initial_port
         #: The profile being edited; None means "add a new one".
         self._editing = profile
         #: True when the form opens pre-filled from a clone: saving appends a
@@ -644,15 +760,43 @@ class ProfileForm(ModalScreen[Profile | None]):
         self._init()
 
     def _init(self) -> None:
-        self.query_one("#name", Input).focus()
+        # On a slow mount the child widgets may not exist yet; retry next refresh
+        # instead of raising NoMatches (this fired intermittently under load).
+        if not self.query("#name"):
+            self.call_after_refresh(self._init)
+            return
+        name_input = self.query_one("#name", Input)
+        name_input.focus()
         if self._editing is not None:
             self._prefill(self._editing)
+            return
+        if self._initial_command or self._initial_name or self._initial_port is not None:
+            self._prefill_command()
             return
         if self._uses_config and self._runs:
             first = str(self._runs[0])
             self._pending_preset = ("runconfig", first)
             self.query_one("#runconfig", Select).value = first
             self._select_run(first)
+
+    def _prefill_command(self) -> None:
+        """Fill the form from a pasted command (name / arguments / port)."""
+        if self._initial_name:
+            self.query_one("#name", Input).value = self._initial_name
+        if self._initial_port is not None and self.query("#port"):
+            self.query("#port").first(Input).value = str(self._initial_port)
+        if self._initial_command:
+            self.query_one("#command", Input).value = self._initial_command
+            # Land the caret at the end so the user can keep typing.
+            field = self.query_one("#command", Input)
+            field.cursor_position = len(field.value)
+        # A wrapper engine still needs a run config; default to the first one so
+        # a pasted command can be saved without an extra pick.
+        if self._uses_config and self._runs:
+            first = str(self._runs[0])
+            self._pending_preset = ("runconfig", first)
+            self.query_one("#runconfig", Select).value = first
+            self._run_path = first
 
     def _consume_preset(self, select_id: str, value: object) -> bool:
         """True for the one Changed event caused by setting the default value."""
@@ -991,22 +1135,6 @@ class ParamRow(Horizontal):
             return bool(value) and not self._is_off(value)
         return bool(value)
 
-    def tokens(self) -> list[str]:
-        """The argv tokens for this row; raises ValueError on a bad value."""
-        if self._setting:
-            return []
-        value = self._typed_value()
-        if self.spec.kind == "bool":
-            if self.spec.optional_value:
-                return ["--" + self.flag, value] if value else []
-            return [] if not value or self._is_off(value) else ["--" + self.flag]
-        if not value:
-            return []
-        # Raw, unquoted: `join_command` adds quotes only when the token is
-        # turned back into display text. Quoting here too would re-quote an
-        # already quoted value (and every save would add another layer).
-        return ["--" + self.flag, value]
-
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if self._pick_button is None or event.button is not self._pick_button:
             return
@@ -1052,16 +1180,27 @@ class ParamPool(VerticalScroll):
         self.bottom = Static("", id="pool-bottom")
         yield self.bottom
 
-    def ensure_rows(self) -> None:
-        """Create the fixed row window once, mounted in a single batch."""
-        if self._built or self.bottom is None:
+    def ensure_rows(self, minimum: int = 0) -> None:
+        """Create the row window (growable) and mount the missing rows.
+
+        Grows when the visible pane is taller than the default window, so a tall
+        terminal can still cover its viewport with mounted rows.
+        """
+        target = max(POOL_ROWS, minimum)
+        if target > self.window_size:
+            self.window_size = target
+        if self.bottom is None:
             return
         self._built = True
-        self.rows = [ParamRow("", FlagSpec(name=""), None) for _ in range(self.window_size)]
-        for row in self.rows:
+        missing = self.window_size - len(self.rows)
+        if missing <= 0:
+            return
+        new = [ParamRow("", FlagSpec(name=""), None) for _ in range(missing)]
+        for row in new:
             row.display = False
         with self.app.batch_update():
-            self.mount_all(self.rows, before=self.bottom)
+            self.mount_all(new, before=self.bottom)
+        self.rows.extend(new)
 
     def set_total(self, total: int) -> None:
         self.total = total
@@ -1089,15 +1228,40 @@ class ParamPool(VerticalScroll):
             self._binding = False
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
-        if self._binding or not self.rows or not self.total:
+        # Keep the scrollbar thumb in step with the offset. This override hides
+        # the base one, and without the super call the thumb was stuck at 0 even
+        # though the window re-bound correctly -- "the scrollbar doesn't show
+        # where we are".
+        super().watch_scroll_y(old_value, new_value)
+        if self._binding or not self.total:
+            return
+        viewport = max(1, self.size.height)
+        if viewport > self.window_size:
+            self.ensure_rows(viewport)
+        if not self.rows:
             return
         window = min(self.window_size, self.total)
-        offset = max(0, min(int(new_value), max(0, self.total - window)))
-        # Re-bind only when the window would actually show different rows; a
-        # one-line scroll inside the window is free.
-        if abs(offset - self.window_offset) >= max(1, window // 2):
-            with self.app.batch_update():
-                self.bind(offset)
+        if window >= self.total:
+            return  # the whole list is mounted; offsets do not matter
+        y = int(new_value)
+        top = self.window_offset
+        # Keep the viewport inside the mounted rows [top, top + window). The old
+        # rule only re-bound after half a window, so scrolling back up past the
+        # offset left the top of the viewport over the spacer: blank lines and
+        # missing flags. Re-bind whenever the viewport would leave the window.
+        if top <= y and y + viewport <= top + window:
+            return
+        # Re-center with headroom on both sides, so the next scroll direction
+        # does not immediately need another re-bind.
+        span = max(1, window - viewport)
+        offset = y - span // 2
+        offset = max(0, min(offset, max(0, self.total - window)))
+        # Guarantee coverage even when rounding put the window in the wrong spot.
+        offset = min(offset, y)
+        if y + viewport > offset + window:
+            offset = max(0, y + viewport - window)
+        with self.app.batch_update():
+            self.bind(offset)
 
     def scroll_to_index(self, index: int) -> None:
         """Bring a given row into the window (used when a row is revealed)."""
@@ -1139,7 +1303,6 @@ class ProfileDetail(Vertical):
         self._pool_active = False
         #: First flag index shown by the pool (its scroll offset).
         self._pool_offset = 0
-        self._gap: Static | None = None
         self._help_shown: str | None = None
         #: Identity of the previous row set, to skip rebuilding unchanged rows.
         self._rows_signature: tuple[str, tuple[str, ...]] | None = None
@@ -1320,7 +1483,7 @@ class ProfileDetail(Vertical):
         port_spec = engine.spec("port") if engine is not None else None
         if port_spec is None:
             port_spec = FlagSpec(name="port", value_type="int")
-        port_value = values.get("port") or str(profile.port or _profile_port(profile) or "")
+        port_value = values.get("port") or str(profile.port or profile_port(profile) or "")
         desired.append(("port", port_spec, port_value, bool(port_value), True))
         present = [name for name in order if name not in hidden]
         present = self._sort_flags(present)
@@ -1519,9 +1682,6 @@ class ProfileDetail(Vertical):
             if row.display:
                 self._current[row.flag] = row._typed_value()
 
-    def _current_value(self, name: str) -> str:
-        return self._current.get(name, "")
-
     def _param_tokens(self) -> list[str]:
         """Every flag's argv, read from the value model (visible rows or not)."""
         tokens: list[str] = []
@@ -1663,12 +1823,6 @@ class ProfileDetail(Vertical):
     def _pool(self) -> ParamPool:
         return self.query_one(ParamPool)
 
-    def _mount_target(self) -> ParamPool | VerticalScroll:
-        """Where new rows go: the pool when active, else the plain scroll."""
-        return self._pool() if self._pool_active else self.query_one(
-            "#detail-params", VerticalScroll
-        )
-
     def _activate_pool(self) -> None:
         """Show the expanded flags through a re-used window of rows.
 
@@ -1682,9 +1836,13 @@ class ProfileDetail(Vertical):
         plain.display = False
         pool.display = True
         self._pool_active = True
-        pool.ensure_rows()
+        pool.ensure_rows(pool.size.height)
         pool.on_bind = self._bind_pool
         pool.set_total(len(self._desired))
+        # A reused pool keeps its old scroll offset; a switch starts at the top,
+        # and leaving the scroll where it was would put the viewport over a spacer.
+        if self._pool_offset == 0:
+            pool.scroll_to(y=0, animate=False, immediate=True)
         pool.bind(self._pool_offset, force=True)
         self.call_after_refresh(self._refresh_add_options)
 
@@ -2261,7 +2419,6 @@ class SwitcherApp(App):
         self.server: ServerProcess | None = None
         self.current_build: Build | None = None
         self.models: list[ModelFile] = []
-        self._started_at: float = 0.0
         self._stopped_by_user = True
         #: True while a spawn is in flight, so "not running yet" is not "exited".
         self._starting = False
@@ -2274,6 +2431,9 @@ class SwitcherApp(App):
         self._servers: list[RunningServer] = []
         #: Maps build-list row index -> Build (group headers have None).
         self._build_rows: list[Build | None] = []
+        #: A build to select after the next rebuild (e.g. the one that took a
+        #: deleted build's place). Consumed once by `_render_build_list`.
+        self._pending_build_select: str | None = None
         #: Running build names, so grouping only rebuilds when the set changes.
         self._running_names: set[str] = set()
         #: Selected profile key currently shown in the right-hand editor.
@@ -2446,9 +2606,13 @@ class SwitcherApp(App):
     def _render_build_list(self) -> None:
         """Running builds first, then the rest in their stable config order."""
         selected = self._selected_build()
-        selected_name = selected.name if selected is not None else None
+        # A delete sets `_pending_build_select` to the build that took the removed
+        # one's place; prefer it so focus does not jump back to the first row.
+        selected_name = self._pending_build_select or (
+            selected.name if selected is not None else None
+        )
+        self._pending_build_select = None
         view = self.query_one("#build-list", SelectableList)
-        view.clear()
         self._build_labels = {}
         self._build_markup_text = {}
         self._build_rows = []
@@ -2459,24 +2623,30 @@ class SwitcherApp(App):
         ]
         rest = [build for build in self.config.builds if build not in running]
 
+        # (key, factory) rows, in display order. Keys are unique per row so a
+        # rebuild reuses the mounted rows instead of mounting a second set.
+        rows: list[tuple[str, object]] = []
+
         def header(title: str) -> None:
-            view.append(
-                ListItem(
+            def factory() -> ListItem:
+                return ListItem(
                     Label(title, classes="build-group"),
                     classes="build-group-item",
                     disabled=True,
                 )
-            )
+
+            rows.append(("\0header:" + title, factory))
             self._build_rows.append(None)
 
         def build_row(build: Build) -> None:
             markup = _build_markup(build, self._status_for(build))
-            label = Label(markup)
-            self._build_labels[build.name] = label
-            self._build_markup_text[build.name] = markup
-            item = ListItem(label)
-            item.item_key = build.name  # type: ignore[attr-defined]
-            view.append(item)
+
+            def factory(build: Build = build, markup: str = markup) -> ListItem:
+                item = ListItem(Label(markup))
+                item.item_key = build.name  # type: ignore[attr-defined]
+                return item
+
+            rows.append((build.name, factory))
             self._build_rows.append(build)
 
         if running:
@@ -2487,6 +2657,22 @@ class SwitcherApp(App):
                 header("all")
         for build in rest:
             build_row(build)
+
+        items = view.reconcile(rows)
+        # Reused rows keep their original Label (the fresh one made in the factory
+        # was discarded), so repaint the live Label to the current markup. Without
+        # this, a row that stayed across a regroup would show its old dot.
+        for item, row in zip(items, self._build_rows, strict=False):
+            if row is None:
+                continue
+            label = next((c for c in item.children if isinstance(c, Label)), None)
+            if label is None:
+                continue
+            markup = _build_markup(row, self._status_for(row))
+            if str(label.render()) != markup:
+                label.update(markup)
+            self._build_labels[row.name] = label
+            self._build_markup_text[row.name] = markup
 
         if not self._build_rows:
             view.index = None
@@ -2646,20 +2832,7 @@ class SwitcherApp(App):
 
     def _profile_for_server(self, build: Build, server: RunningServer) -> Profile | None:
         """Which profile of `build` this process is running, if it can be told."""
-        server_model = _arg_value(server.cmdline, "--model", "-m")
-        server_config = _arg_value(server.cmdline, "--config", "-config")
-        port_matches: list[Profile] = []
-        for profile in build.profiles:
-            args = split_command(profile.command)
-            model = _arg_value(args, "--model", "-m")
-            if profile.config and server_config and _same_path(profile.config, server_config):
-                return profile
-            if model and server_model and _same_path(model, server_model):
-                return profile
-            if server.port and _profile_port(profile) == server.port:
-                port_matches.append(profile)
-        # A port alone is only enough when it identifies one profile.
-        return port_matches[0] if len(port_matches) == 1 else None
+        return profile_for_server(build, server)
 
     def _profile_running(self, build: Build, profile: Profile) -> bool:
         if (
@@ -2732,7 +2905,7 @@ class SwitcherApp(App):
             if server is not None:
                 status = self._status_for(build)
                 health = "healthy" if status is not None and status.healthy else "starting"
-                port = server.port or _profile_port(profile)
+                port = server.port or profile_port(profile)
                 detail.set_state(
                     True,
                     f"running · pid {server.pid} · :{port} · {health}",
@@ -2803,29 +2976,31 @@ class SwitcherApp(App):
         single switch. Reusing the mounted `ListItem`s (only their label text and
         key change) drops that to the handful that are genuinely new.
         """
-        children = list(view.children)
-        # Remove surplus rows from the end.
-        for extra in children[len(profiles):]:
-            extra.remove()
-        keep = children[: len(profiles)]
-        for index, profile in enumerate(profiles):
+        entries: list[tuple[object, object]] = []
+        for profile in profiles:
             markup = _profile_markup(profile)
-            key = _profile_key(profile)
-            if index < len(keep):
-                item = keep[index]
-                item.item_key = key  # type: ignore[attr-defined]
-                label = next(
-                    (c for c in item.children if c.has_class("profile-row")), None
-                )
-                if label is not None and str(label.render()) != markup:
-                    label.update(markup)
-            else:
-                view.append(self._profile_item(profile))
 
-    def _profile_item(self, profile: Profile) -> ListItem:
+            def factory(profile: Profile = profile, markup: str = markup) -> ListItem:
+                return self._profile_item(profile, markup)
+
+            entries.append((_profile_key(profile), factory))
+
+        items = view.reconcile(entries)
+        # The keys survive a rebuild, but a reused row's label must reflect the
+        # profile's current text (rename/port/command edits land in the markup).
+        for item, profile in zip(items, profiles, strict=False):
+            item.item_key = _profile_key(profile)  # type: ignore[attr-defined]
+            label = next(
+                (c for c in item.children if c.has_class("profile-row")), None
+            )
+            markup = _profile_markup(profile)
+            if label is not None and str(label.render()) != markup:
+                label.update(markup)
+
+    def _profile_item(self, profile: Profile, markup: str | None = None) -> ListItem:
         """Two lines like a build row; start/stop live in the right pane."""
         item = ListItem(
-            Label(_profile_markup(profile), classes="profile-row"),
+            Label(markup or _profile_markup(profile), classes="profile-row"),
             classes="profile-item",
         )
         item.item_key = _profile_key(profile)  # type: ignore[attr-defined]
@@ -2899,10 +3074,15 @@ class SwitcherApp(App):
         # A profile is started with its own button, not by being selected.
 
     def on_paste(self, event: events.Paste) -> None:
+        if self.screen is not self.screen_stack[0]:
+            return
+        # A whole command line (`llama-server.exe -m ... -c 8192`) becomes a new
+        # profile on the selected build, pre-filled from the pasted arguments.
+        if is_command_paste(event.text):
+            self._add_profile_from_command(event.text)
+            return
         paths = existing_paths(parse_dropped_paths(event.text))
         if not paths:
-            return
-        if self.screen is not self.screen_stack[0]:
             return
         directories = [p for p in paths if p.is_dir()]
         models = [p for p in paths if is_model_file(p)]
@@ -2912,6 +3092,52 @@ class SwitcherApp(App):
             self._add_model_profile(models)
         else:
             self.action_add_build(str(paths[0]))
+
+    def _add_profile_from_command(self, text: str) -> None:
+        """Open the profile form filled from a pasted command line."""
+        build = self._selected_build()
+        if build is None:
+            self.notify("Select a build first, then paste the command", severity="warning")
+            return
+        parsed = parse_command(text)
+        if parsed is None:
+            return
+
+        # The pasted executable's name is only a hint: warn when it is a
+        # different program than the selected build's, but still let the user
+        # save (they may have pasted flags for the build they meant to use).
+        pasted_exe = parsed.executable_path.name.lower()
+        if build.binary and pasted_exe and pasted_exe != Path(build.binary).name.lower():
+            self.notify(
+                f"Command is for {pasted_exe}, this build runs {Path(build.binary).name}",
+                severity="warning",
+            )
+
+        args = list(parsed.args)
+        port = _port_from_args(args)
+        name = _profile_name_from_args(args) or "pasted profile"
+        # Port lives in its own field (and the starter appends it); leaving it in
+        # the arguments too would emit `--port` twice.
+        command = join_command(_without_port(args))
+
+        def handle(profile: Profile | None) -> None:
+            if profile is None:
+                return
+            build.profiles.append(profile)
+            self._profile_selection[build.name] = _profile_key(profile)
+            save_config(self.config)
+            self._reload_profiles()
+            self.notify(f"Added profile {profile.name}")
+
+        self.push_screen(
+            self._profile_form(
+                build,
+                initial_command=command,
+                initial_name=name,
+                initial_port=port,
+            ),
+            handle,
+        )
 
     def _add_model_profile(self, models: list[Path]) -> None:
         build = self._selected_build()
@@ -2981,16 +3207,34 @@ class SwitcherApp(App):
         if build is None:
             self.notify("Select a build first", severity="warning")
             return
+        # No dialog: append a draft and drop the caret straight into the name
+        # field in the right pane, where the rest is edited inline.
+        profile = Profile(name=self._new_profile_name(build))
+        build.profiles.append(profile)
+        self._profile_selection[build.name] = _profile_key(profile)
+        save_config(self.config)
+        self._reload_profiles()
+        self.notify(f"Added profile {profile.name}")
+        self._focus_profile_name()
 
-        def handle(profile: Profile | None) -> None:
-            if profile is None:
-                return
-            build.profiles.append(profile)
-            save_config(self.config)
-            self._reload_profiles()
-            self.notify(f"Added profile {profile.name}")
+    @staticmethod
+    def _new_profile_name(build: Build) -> str:
+        """A non-colliding default name for a freshly added profile."""
+        taken = {profile.name for profile in build.profiles}
+        candidate = "profile"
+        index = 2
+        while candidate in taken:
+            candidate = f"profile {index}"
+            index += 1
+        return candidate
 
-        self.push_screen(self._profile_form(build), handle)
+    def _focus_profile_name(self) -> None:
+        """Load the just-added profile into the pane and focus its name."""
+        with contextlib.suppress(NoMatches):
+            self._sync_detail()
+            name_input = self.query_one("#detail-name", Input)
+            name_input.focus()
+            name_input.select_all()
 
     @staticmethod
     def _unique_profile_name(build: Build, base: str) -> str:
@@ -3059,13 +3303,23 @@ class SwitcherApp(App):
             self.notify(f"Updated profile {edited.name}")
 
     def _profile_form(
-        self, build: Build, profile: Profile | None = None, clone: bool = False
+        self,
+        build: Build,
+        profile: Profile | None = None,
+        clone: bool = False,
+        *,
+        initial_command: str = "",
+        initial_name: str = "",
+        initial_port: int | None = None,
     ) -> ProfileForm:
         return ProfileForm(
             resolve_engine_spec(build),
             build,
             profile=profile,
             clone=clone,
+            initial_command=initial_command,
+            initial_name=initial_name,
+            initial_port=initial_port,
         )
 
     def action_start(self, build: Build | None = None, profile: Profile | None = None) -> None:
@@ -3088,7 +3342,6 @@ class SwitcherApp(App):
         server = ServerProcess(build, profile)
         self.server = server
         self.current_build = build
-        self._started_at = time.monotonic()
         self._stopped_by_user = False
         self._starting = True
         self._health = None
@@ -3097,10 +3350,10 @@ class SwitcherApp(App):
         self._last_log_tail = []
         console = self._console()
         console.ensure(f"build:{build.name}", build.name)
-        console.clear_tab(f"build:{build.name}")
         console.select(f"build:{build.name}")
         # Give the UI feedback now: building the command probes the engine
-        # (`--help`) and spawning a cold binary can take seconds.
+        # (`--help`) and spawning a cold binary can take seconds. The tab is not
+        # cleared here: a start that fails must keep the previous run's output.
         self._log(f"$ starting {build.name} / {profile.name}")
         self._set_status()
         self._run_start(server)
@@ -3111,28 +3364,60 @@ class SwitcherApp(App):
         try:
             cmd = await asyncio.to_thread(server.start)
         except ValueError as exc:
-            self.server = None
-            self._log(f"$ cannot start {server.profile.name}")
-            for problem in str(exc).split("; "):
-                self._log(f"  ✗ {problem}")
-            self.notify("Command check failed - see log", severity="error", timeout=8)
-            self._set_status()
+            self._fail_start(
+                server,
+                headline=f"$ cannot start {server.profile.name}",
+                problems=str(exc).split("; "),
+                message="Command check failed - see log",
+            )
             return
         except Exception as exc:
-            self.server = None
-            self.notify(str(exc), severity="error")
-            self._set_status()
+            self._fail_start(
+                server,
+                headline=f"$ cannot start {server.profile.name}",
+                problems=[str(exc)],
+                message=str(exc),
+            )
             return
         finally:
             if self.server is server:
                 self._starting = False
         if self.server is not server or not self.is_mounted:
             return
+        # The process is up, so this is genuinely a fresh run: clear the tab now,
+        # not before the attempt, then replay the startup lines.
+        console = self._console()
+        console.clear_tab(f"build:{server.build.name}")
+        self._log(f"$ starting {server.build.name} / {server.profile.name}")
         self._log(f"$ {describe_command(cmd)}")
         self._log(f"started (pid {server.pid})")
         self.notify(f"Started {server.profile.name}")
         self._set_status()
         self._reload_profiles()
+        self.refresh_build_health()
+
+    def _fail_start(
+        self,
+        server: ServerProcess,
+        *,
+        headline: str,
+        problems: list[str],
+        message: str,
+    ) -> None:
+        """A start that never spawned: keep the build's tab and show the error.
+
+        The tab must survive the next process scan so the failure stays readable
+        in the engine's own console, exactly like a crash after the spawn. The
+        server object is kept (never running) solely to keep that status.
+        """
+        self._exited = True
+        self._starting = False
+        self._stopped_by_user = True
+        self._log(headline)
+        for problem in problems:
+            self._log(f"  ✗ {problem}")
+        self.notify(message, severity="error", timeout=8)
+        self._set_status()
         self.refresh_build_health()
 
     def action_apply_flags(self) -> None:
@@ -3257,7 +3542,6 @@ class SwitcherApp(App):
             server = ServerProcess(build, profile)
             self.server = server
             self.current_build = build
-            self._started_at = time.monotonic()
             self._stopped_by_user = False
             self._starting = True
             self._health = None
@@ -3294,25 +3578,45 @@ class SwitcherApp(App):
         self.notify(f"Detecting tags for {build.name}...")
 
     def action_delete(self) -> None:
-        """Delete the selected profile, else the selected build."""
+        """Delete the selected profile, else the selected build.
+
+        The selection moves to whatever took the removed row's place (the next
+        item), or to the previous one when it was last. It must never fall back
+        to the first row: pressing delete twice would then delete a different
+        item than the one the user was looking at.
+        """
         build = self._selected_build()
         if build is None:
             return
         profile = self._selected_profile()
-        if profile is not None:
+        if profile is not None and profile in build.profiles:
+            index = build.profiles.index(profile)
             build.profiles.remove(profile)
-            if self._profile_selection.get(build.name) == _profile_key(profile):
-                del self._profile_selection[build.name]
-        else:
+            remaining = build.profiles
+            if remaining:
+                chosen = remaining[index] if index < len(remaining) else remaining[-1]
+                self._profile_selection[build.name] = _profile_key(chosen)
+            else:
+                self._profile_selection.pop(build.name, None)
+        elif build in self.config.builds:
+            index = self.config.builds.index(build)
             self.config.builds.remove(build)
             self._profile_selection.pop(build.name, None)
+            remaining = self.config.builds
+            self._pending_build_select = (
+                (remaining[index] if index < len(remaining) else remaining[-1]).name
+                if remaining
+                else None
+            )
         save_config(self.config)
         self._reload_builds()
         self.notify("Deleted")
 
     def on_unmount(self) -> None:
-        if self.server:
-            self.server.stop()
+        # The server is spawned detached with its output going to a file, so it
+        # deliberately outlives the TUI: quitting only closes the switcher, and
+        # the running build is reattached (process scan + log file) next launch.
+        pass
 
 
 def run_app() -> None:

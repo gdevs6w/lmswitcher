@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from .config import Build, Profile
@@ -26,7 +27,7 @@ from .engines import (
     load_engine_cached,
     workdir_for,
 )
-from .processes import check_engine_health, ready_file_path
+from .processes import capture_log_path, check_engine_health, ready_file_path
 from .spec import (
     LaunchSpec,
     check,
@@ -227,9 +228,18 @@ def _python_for(engine: Engine) -> Path | None:
 
 
 def build_argv(
-    engine: Engine, spec: LaunchSpec, profile: Profile, *, prepare: bool = False
+    engine: Engine,
+    spec: LaunchSpec,
+    profile: Profile,
+    *,
+    prepare: bool = False,
+    log_to_file: bool = True,
 ) -> list[str]:
-    """Expand the engine's command template into an argv list."""
+    """Expand the engine's command template into an argv list.
+
+    `log_to_file` is false for a direct run: the engine writes to the terminal
+    we share with it, so redirecting its log to a file would hide the output.
+    """
     wrapper = find_launcher(engine)
     port = effective_port(spec, profile)
     values = {
@@ -249,7 +259,8 @@ def build_argv(
         argv = render_template(engine.command, values)
         if port and engine.supports("port"):
             argv = _with_port(argv, port)
-        argv = _with_log_file(argv, engine, port)
+        if log_to_file:
+            argv = _with_log_file(argv, engine, port)
     return argv
 
 
@@ -279,17 +290,16 @@ def port_of(spec: LaunchSpec) -> int:
 
 def _raw_argv(build: Build, profile: Profile) -> list[str] | None:
     """For binaries that are not a known engine: exec them with the args as-is."""
+    from .discovery import resolve_binary
+
     root = Path(build.path).expanduser()
     if root.is_file():
         binary = root
     else:
-        candidate = root / build.binary
-        if candidate.is_file():
-            binary = candidate
-        elif (candidate.parent / (build.binary + ".exe")).is_file():
-            binary = candidate.parent / (build.binary + ".exe")
-        else:
+        found = resolve_binary(build.path, build.binary) if build.binary else None
+        if found is None:
             return None
+        binary = found
     return [str(binary), *split_command(profile.command)]
 
 
@@ -310,6 +320,16 @@ class ServerProcess:
         self.ready_file: Path | None = None
         #: Log file the starter added itself (only when the engine supports one).
         self.log_file: Path | None = None
+        #: Engine's own `--log-file` from the command, when it has one.
+        self.engine_log: Path | None = None
+        #: File `_pump` tails: the engine log, else the captured stdout.
+        self.tail_path: Path | None = None
+        #: Command line used to launch, kept for display.
+        self.command_argv: list[str] = []
+        #: Where `_pump` starts reading the tail file (0 for a fresh capture).
+        self._tail_start = 0
+        #: While set, output is read but discarded (nobody is watching).
+        self._detached = False
         self.lines: queue.Queue[str | None] = queue.Queue()
 
     @property
@@ -340,18 +360,25 @@ class ServerProcess:
         if engine.binary is None and not _wrapper_present(engine):
             raise FileNotFoundError(f"{engine.family} binary not found under {self.build.path}")
 
-    def command(self, *, prepare: bool = False) -> list[str]:
+    def command(self, *, prepare: bool = False, log_to_file: bool = True) -> list[str]:
         engine, spec = plan(self.build, self.profile)
         self.engine, self.spec = engine, spec
         self.log_file = None
+        self.engine_log = None
         if engine is None:
             raw = _raw_argv(self.build, self.profile)
             if raw is None:
                 raise FileNotFoundError(f"{self.build.binary} not found under {self.build.path}")
             return raw
         self._check(engine, spec)
-        cmd = build_argv(engine, spec, self.profile, prepare=prepare)
-        self.log_file = _auto_log_file(engine, cmd, effective_port(spec, self.profile))
+        cmd = build_argv(
+            engine, spec, self.profile, prepare=prepare, log_to_file=log_to_file
+        )
+        if log_to_file:
+            port = effective_port(spec, self.profile)
+            self.log_file = _auto_log_file(engine, cmd, port)
+        if engine.log_flag:
+            self.engine_log = _log_path_in(cmd, engine)
         return cmd
 
     def preview(self) -> tuple[list[str], list[str]]:
@@ -382,44 +409,122 @@ class ServerProcess:
             return str(root)
         return workdir_for(self.build.path)
 
+    def _capture_path(self) -> Path:
+        """Dedicated file the spawned process writes its stdout/stderr to.
+
+        Separate from any engine ``--log-file`` on purpose: two writers on one
+        file would interleave. Writing to a file instead of a pipe is what lets
+        the server outlive the switcher -- a pipe is closed when we exit
+        (SIGPIPE on POSIX), while a file just keeps growing.
+        """
+        family = self.engine.family if self.engine is not None else (self.build.name or "raw")
+        return capture_log_path(family, self.port)
+
     def start(self) -> list[str]:
         cmd = self.command(prepare=True)
+        self.command_argv = cmd
         self.ready_file = (
             _ready_file(self.engine, port_of(self.spec), prepare=True)
             if self.engine is not None and _wrapper_present(self.engine) and self.spec is not None
             else None
         )
+        capture = self._capture_path()
+        capture.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            capture.unlink(missing_ok=True)
         if self.log_file is not None:
             with contextlib.suppress(OSError):
                 self.log_file.unlink(missing_ok=True)
+        # Show the engine's own log when it has one; otherwise the captured stdout.
+        self.tail_path = self.engine_log if self.engine_log is not None else capture
+        self._tail_start = 0
+        if self.tail_path is not None:
+            with contextlib.suppress(OSError):
+                self._tail_start = self.tail_path.stat().st_size
         env = dict(os.environ)
         if self.spec is not None:
             env.update(self.spec.env)
-        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        self.proc = subprocess.Popen(
-            cmd,
-            cwd=self.workdir(),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            creationflags=flags,
-        )
+        if sys.platform == "win32":
+            # No console window; a new process group keeps the child off the
+            # console's Ctrl+C so it survives the switcher closing.
+            flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            flags = 0
+        with open(capture, "ab", buffering=0) as sink:
+            self.proc = subprocess.Popen(
+                cmd,
+                cwd=self.workdir(),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=sink,
+                stderr=subprocess.STDOUT,
+                start_new_session=sys.platform != "win32",
+                creationflags=flags,
+            )
         threading.Thread(target=self._pump, daemon=True).start()
         return cmd
 
     def _pump(self) -> None:
+        """Tail the capture file into `self.lines` while the process runs.
+
+        The child no longer writes into a pipe we own (that would tie its
+        lifetime to ours), so its output is read back from the file it writes.
+        """
         proc = self.proc
-        if proc is None or proc.stdout is None:
+        if proc is None:
             return
-        for line in proc.stdout:
-            self.lines.put(line.rstrip("\r\n"))
-        code = proc.wait()
-        self.lines.put(f"[process exited with code {code}]")
-        self.lines.put(None)
+        path = self.tail_path
+        offset = self._tail_start
+        while proc.poll() is None:
+            if path is not None:
+                offset = self._read_new(path, offset)
+            time.sleep(0.1)
+        if path is not None:
+            self._read_new(path, offset, final=True)
+        code = proc.returncode
+        self._emit(f"[process exited with code {code}]")
+        self._emit(None)
+
+    def _emit(self, line: str | None) -> None:
+        if self._detached:
+            return
+        self.lines.put(line)
+
+    def _read_new(self, path: Path, offset: int, *, final: bool = False) -> int:
+        """Push whatever the file gained since `offset`; return the new offset."""
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(offset)
+                data = handle.read()
+        except OSError:
+            return offset
+        if not data:
+            return offset
+        end = offset + len(data)
+        text = data.decode("utf-8", "replace")
+        if not final and text and not text.endswith("\n"):
+            # Keep the partial line for the next poll.
+            cut = text.rfind("\n")
+            if cut == -1:
+                return offset
+            text = text[: cut + 1]
+            end = offset + len(text.encode("utf-8"))
+        for line in text.splitlines():
+            self._emit(line)
+        return end
+
+    def detach(self) -> None:
+        """Stop feeding `lines`: nobody is watching, the server keeps running."""
+        self._detached = True
+
+    def attach(self) -> None:
+        """Resume feeding `lines` (e.g. the compact view opened the server again)."""
+        self._detached = False
+        while True:
+            try:
+                self.lines.get_nowait()
+            except queue.Empty:
+                break
 
     def drain(self) -> list[str]:
         out = []
@@ -444,6 +549,24 @@ class ServerProcess:
                 proc.wait(timeout=2)
         self.proc = None
 
+    def stop_async(self, timeout: float = 5.0) -> None:
+        """Terminate off the caller's thread so a UI never freezes on it."""
+        proc = self.proc
+        self.proc = None
+        if proc is None or proc.poll() is not None:
+            return
+
+        def _stop() -> None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=2)
+
+        threading.Thread(target=_stop, daemon=True).start()
+
     def health(self) -> bool:
         return check_engine_health(self.engine, self.port, self.pid)
 
@@ -453,3 +576,56 @@ class ServerProcess:
 
 def describe_command(cmd: list[str]) -> str:
     return join_command(cmd)
+
+
+def run_attached(build: Build, profile: Profile) -> int:
+    """Run a profile in this terminal instead of behind the detached switcher.
+
+    The child shares our stdin/stdout/stderr and our console process group, so
+    its log streams straight through and Ctrl+C reaches the engine directly.
+    No capture file is written and no ``--log-file`` is added, since that would
+    send the log to the file instead of the screen. Returns the exit status
+    (130 when stopped with Ctrl+C).
+    """
+    server = ServerProcess(build, profile)
+    try:
+        cmd = server.command(prepare=True, log_to_file=False)
+    except Exception as exc:
+        print(f"{build.name} / {profile.name}: {exc}", file=sys.stderr)
+        return 1
+    server.command_argv = cmd
+    env = dict(os.environ)
+    if server.spec is not None:
+        env.update(server.spec.env)
+    if os.name == "nt":
+        os.system("")  # enable ANSI/VT processing in the Windows console
+    print(describe_command(cmd), flush=True)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=server.workdir(),
+            env=env,
+            stdin=sys.stdin,
+            stdout=sys.stdout,
+            stderr=sys.stderr,
+        )
+    except OSError as exc:
+        print(f"{build.name} / {profile.name}: {exc}", file=sys.stderr)
+        return 1
+    try:
+        while proc.poll() is None:
+            # A short timeout, not a blocking wait: control returns to Python
+            # often enough for Ctrl+C to interrupt this loop.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=0.25)
+    except KeyboardInterrupt:
+        # The console delivered Ctrl+C to the engine as well; give it a moment
+        # to shut down, then make sure it is gone.
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=5)
+        if proc.poll() is None:
+            proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=3)
+        return 130
+    return proc.returncode or 0

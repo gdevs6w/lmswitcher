@@ -40,7 +40,6 @@ def normalize(name: str) -> str:
 
 
 _OPTION_RE = re.compile(r"^-{1,2}[A-Za-z0-9][\w.-]*$")
-_PLACEHOLDER_RE = re.compile(r"^[A-Za-z][\w,.<>|/-]*$")
 _BRACKET_RE = re.compile(r"^\[[^\]]*\]$")
 _COLUMN_SPLIT_RE = re.compile(r"\s{2,}")
 

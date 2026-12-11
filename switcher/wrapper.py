@@ -13,7 +13,6 @@ import json
 from pathlib import Path
 
 from .engines import Engine
-from .spec import iter_flags
 
 
 def engine_flags(engine: Engine, args: list[str]) -> list[str]:
@@ -77,8 +76,3 @@ def set_engine_args(path: Path, tokens: list[str]) -> bool:
     except OSError:
         return False
     return True
-
-
-def unapplied_flags(engine: Engine, args: list[str]) -> list[str]:
-    """Flags that will not reach the engine if the wrapper starts it."""
-    return [flag for flag, _ in iter_flags(engine_flags(engine, args))]

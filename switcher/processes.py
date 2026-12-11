@@ -20,9 +20,10 @@ try:
 except ImportError:  # pragma: no cover - psutil is a hard dependency of the UI
     psutil = None  # type: ignore[assignment]
 
-from .config import Config
+from .config import Build, Config, Profile
 from .discovery import resolve_binary
-from .engines import Engine, EngineSpec, launcher_names, process_names
+from .engines import Engine, EngineSpec, config_port, launcher_names, process_names
+from .spec import split_command
 
 
 def _process_names() -> set[str]:
@@ -67,11 +68,55 @@ class RunningServer:
 @dataclass
 class ScannedBuild:
     name: str
-    path: str
-    binary: str
     found: bool
     engine: str | None = None
-    version: str | None = None
+
+
+def arg_value(args: list[str], *flags: str) -> str | None:
+    """Value of `--flag value` or `--flag=value` in a token list."""
+    for index, token in enumerate(args):
+        if token in flags and index + 1 < len(args):
+            return args[index + 1]
+        for flag in flags:
+            if token.startswith(flag + "="):
+                return token.split("=", 1)[1]
+    return None
+
+
+def same_path(left: str | None, right: str | None) -> bool:
+    if not left or not right:
+        return False
+    return str(Path(left).expanduser()).lower() == str(Path(right).expanduser()).lower()
+
+
+def profile_port(profile: Profile) -> int:
+    """The port a profile listens on: its field, else the run config's."""
+    if profile.port:
+        return profile.port
+    if profile.config:
+        return config_port(Path(profile.config)) or 0
+    return 0
+
+
+def profile_for_server(build: Build, server: RunningServer) -> Profile | None:
+    """Which profile of `build` this process is running, if it can be told.
+
+    Shared by the TUI and the compact picker: match the run config first, then
+    the model, and fall back to a port only when it identifies a single profile.
+    """
+    server_model = arg_value(server.cmdline, "--model", "-m")
+    server_config = arg_value(server.cmdline, "--config", "-config")
+    port_matches: list[Profile] = []
+    for profile in build.profiles:
+        args = split_command(profile.command)
+        model = arg_value(args, "--model", "-m")
+        if profile.config and server_config and same_path(profile.config, server_config):
+            return profile
+        if model and server_model and same_path(model, server_model):
+            return profile
+        if server.port and profile_port(profile) == server.port:
+            port_matches.append(profile)
+    return port_matches[0] if len(port_matches) == 1 else None
 
 
 def _proc_name(proc: psutil.Process) -> str:
@@ -102,6 +147,23 @@ def check_health(port: int, path: str = "/health", timeout: float = 0.4) -> bool
 def ready_file_path(family: str, port: int) -> Path:
     """Where a wrapper publishes its instance record."""
     return Path(tempfile.gettempdir()) / "switcher" / f"{family}-{port or 0}.ready.json"
+
+
+def capture_log_path(family: str, port: int) -> Path:
+    """Where a directly-started engine's stdout/stderr are captured.
+
+    Unlike the engine's own ``--log-file``, this file is written by the OS
+    redirect, so it exists even for engines that have no log flag. Because the
+    output goes to a file (not a pipe owned by the switcher), the server keeps
+    running after the switcher exits, and the log survives for reattachment.
+    """
+    family = re.sub(r"[^A-Za-z0-9._-]+", "_", family or "engine") or "engine"
+    return (
+        Path(tempfile.gettempdir())
+        / "switcher"
+        / "logs"
+        / f"{family}-{port or 0}.stdout.log"
+    )
 
 
 def _pid_alive(pid: int) -> bool:
@@ -208,17 +270,15 @@ def scan_builds(config: Config) -> list[ScannedBuild]:
     scanned: list[ScannedBuild] = []
     for build in config.builds:
         spec = resolve_engine_spec(build, explicit_ok=True)
-        binary = None
+        found = False
         if spec is not None:
-            binary = find_binary(spec, build.path, build.binary)
+            found = find_binary(spec, build.path, build.binary) is not None
         elif build.binary:
-            binary = resolve_binary(build.path, build.binary)
+            found = resolve_binary(build.path, build.binary) is not None
         scanned.append(
             ScannedBuild(
                 name=build.name,
-                path=build.path,
-                binary=binary.name if binary else build.binary,
-                found=binary is not None,
+                found=found,
                 engine=spec.family if spec is not None else None,
             )
         )
@@ -313,17 +373,25 @@ def log_path_for(
             candidate = Path(direct)
             if candidate.is_file():
                 return str(candidate)
-    if not config_key:
-        return None
-    for flag in ("--config", "-config"):
-        config = _arg_after(cmdline, flag)
-        if not config:
-            continue
-        from .engines import read_run_config
+    if config_key:
+        for flag in ("--config", "-config"):
+            config = _arg_after(cmdline, flag)
+            if not config:
+                continue
+            from .engines import read_run_config
 
-        log = read_run_config(Path(config)).get(config_key)
-        if isinstance(log, str) and Path(log).is_file():
-            return log
+            log = read_run_config(Path(config)).get(config_key)
+            if isinstance(log, str) and Path(log).is_file():
+                return log
+    # Last resort: engines without a log flag have their stdout captured to a
+    # well-known file by the redirect, so a server that outlived the switcher
+    # still has a log to reattach to.
+    if engine is not None and not engine.log_flag:
+        port = _port_from_cmdline(cmdline)
+        if port:
+            captured = capture_log_path(engine.family, port)
+            if captured.is_file():
+                return str(captured)
     return None
 
 

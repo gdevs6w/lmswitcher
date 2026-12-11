@@ -36,8 +36,10 @@ class Profile:
 @dataclass
 class Build:
     name: str
+    #: The engine folder (the root the user added). Everything else is inside it.
     path: str
-    #: Empty means "let the engine description decide" (data/engines.toml).
+    #: Executable path *relative* to `path` ("" = let the engine description
+    #: decide). Stored as `exe` in config v2; older files called it `binary`.
     binary: str = ""
     env: dict[str, str] = field(default_factory=dict)
     profiles: list[Profile] = field(default_factory=list)
@@ -52,6 +54,12 @@ class Config:
     model_dirs: list[str] = field(default_factory=list)
     #: Favorite flags per engine family, shown above the rest in the editor.
     favorites: dict[str, list[str]] = field(default_factory=dict)
+
+
+#: Current on-disk shape. v2 made a build "an engine folder + an exe inside it";
+#: v1 files (no `version`, `binary` instead of `exe`) still load and are upgraded
+#: on the next save.
+CONFIG_VERSION = 2
 
 
 def _legacy_command(raw: dict) -> str:
@@ -86,10 +94,13 @@ def _profile_from_dict(raw: dict) -> Profile:
 
 
 def _build_from_dict(raw: dict) -> Build:
+    # v2 calls the executable `exe`; v1 called it `binary` and meant the same
+    # thing (a name inside the build folder). Either key fills the same field.
+    exe = raw.get("exe", raw.get("binary", ""))
     return Build(
         name=raw["name"],
         path=raw["path"],
-        binary=raw.get("binary", ""),
+        binary=exe,
         env=dict(raw.get("env", {})),
         profiles=[_profile_from_dict(p) for p in raw.get("profile", [])],
         tags=list(raw.get("tags", [])),
@@ -120,11 +131,13 @@ def save_config(config: Config, path: Path | None = None) -> Path:
     path = path or config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     data = {
+        "version": CONFIG_VERSION,
         "build": [
             {
                 "name": build.name,
+                # `path` is the engine folder; `exe` is the executable inside it.
                 "path": build.path,
-                "binary": build.binary,
+                "exe": build.binary,
                 "env": build.env,
                 "tags": build.tags,
                 "engine": build.engine,

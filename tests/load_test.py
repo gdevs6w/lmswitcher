@@ -45,7 +45,9 @@ def test_discover_is_fast(tmp: Path) -> None:
     result = discover(str(root))
     elapsed = time.perf_counter() - start
     print(f"discover: {result} in {elapsed:.3f}s")
-    assert result and result[1] == "llama-server.exe"
+    # The engine is a folder: discover returns that root plus the relative path.
+    assert result and result[0] == str(root), result
+    assert result[1].endswith("llama-server.exe"), result
     assert elapsed < 5, elapsed
 
 
@@ -89,7 +91,7 @@ async def test_preview_then_add(tmp: Path) -> None:
             if app.config.builds:
                 break
             await asyncio.sleep(0.02)
-    assert app.config.builds and app.config.builds[0].binary == "llama-server.exe"
+    assert app.config.builds and app.config.builds[0].binary.endswith("llama-server.exe")
     print("preview then add ok")
 
 

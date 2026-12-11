@@ -37,19 +37,13 @@ def cmd_list(_: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_run(ns: argparse.Namespace) -> int:
-    config = load_config()
-    try:
-        build = find_build(config, ns.build)
-        profile = find_profile(build, ns.profile)
-    except KeyError as exc:
-        print(exc.args[0], file=sys.stderr)
-        return 2
+def _run_selected(build, profile) -> int:
+    """Run one profile attached to this console; Ctrl+C stops the server."""
     server = ServerProcess(build, profile)
     try:
         cmd = server.start()
     except Exception as exc:
-        print(exc, file=sys.stderr)
+        print(f"{build.name} / {profile.name}: {exc}", file=sys.stderr)
         return 1
     print(describe_command(cmd))
     try:
@@ -62,9 +56,71 @@ def cmd_run(ns: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_run(ns: argparse.Namespace) -> int:
+    config = load_config()
+    try:
+        build = find_build(config, ns.build)
+        profile = find_profile(build, ns.profile)
+    except KeyError as exc:
+        print(exc.args[0], file=sys.stderr)
+        return 2
+    return _run_selected(build, profile)
+
+
+def cmd_quick(ns: argparse.Namespace) -> int:
+    from .quickpick import pick, run_view
+    from .runner import run_attached
+
+    config = load_config()
+    if not config.builds:
+        print(f"No builds yet. Config: {config_path()}")
+        return 0
+    running: dict[tuple[str, str], ServerProcess] = {}
+    notice = ""
+    while True:
+        chosen = pick(config, query=ns.select or "", notice=notice)
+        notice = ""
+        if chosen is None:
+            return 0
+        build, profile, live, mode = chosen
+        key = (build.name, profile.name)
+        server = running.get(key)
+        if server is not None and not server.running:
+            running.pop(key, None)
+            server = None  # it exited since; start a fresh one
+        if mode == "direct":
+            # A plain attached run: the engine owns this console and Ctrl+C.
+            if server is not None or live is not None:
+                # Already running (possibly from another session): don't spawn a
+                # duplicate, just point at the stop key.
+                notice = f"{profile.name} is already running — press del to stop it"
+                continue
+            run_attached(build, profile)
+            continue
+        if server is None and live is not None:
+            # Already running (possibly from another session): don't spawn a
+            # duplicate, just point at the stop key.
+            notice = f"{profile.name} is already running — press del to stop it"
+            continue
+        # Re-open a running server instead of spawning a duplicate; quitting the
+        # view leaves the server running.
+        server = run_view(build, profile, server=server)
+        running[key] = server
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="switcher", description="Switch llama.cpp / strata builds"
+    )
+    parser.add_argument(
+        "-s",
+        "--select",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="FILTER",
+        help="quick menu: pick a profile grouped by build and run it "
+        "(optional filter to preselect)",
     )
     parser.set_defaults(func=cmd_tui)
     sub = parser.add_subparsers(dest="command")
@@ -81,6 +137,8 @@ def main(argv: list[str] | None = None) -> int:
     p_run.set_defaults(func=cmd_run)
 
     ns = parser.parse_args(argv)
+    if ns.select is not None:
+        return cmd_quick(ns)
     return ns.func(ns)
 
 

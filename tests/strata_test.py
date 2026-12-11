@@ -101,7 +101,7 @@ def test_strata_engine_specs(tmp: Path) -> None:
     assert find_launcher(engine) is None, "no wrapper script in this build"
     assert engine.supports("max-context")
     assert not engine.supports("ctx-size")
-    print("strata engine ok:", engine.source, engine.version)
+    print("strata engine ok:", engine.version)
 
 
 def test_strata_command_has_serve_not_port(tmp: Path) -> None:

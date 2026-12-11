@@ -21,10 +21,6 @@ class ModelFile:
     def name(self) -> str:
         return Path(self.rel).name
 
-    @property
-    def stem(self) -> str:
-        return Path(self.rel).stem
-
     def label(self) -> str:
         return f"{self.name}  ({human_size(self.size)})"
 

@@ -163,23 +163,27 @@ async def test_add_buttons_reuse_actions(tmp: Path) -> None:
     print("add buttons reuse actions ok")
 
 
-async def test_add_profile_button_opens_form(tmp: Path) -> None:
-    """The button goes through the real action, so the form really appears."""
+async def test_add_profile_button_is_inline(tmp: Path) -> None:
+    """The button adds a profile in the pane (no dialog) and focuses its name."""
     app = SwitcherApp()
     app.config = Config(builds=[fake_build()])
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         app._reload_builds()
         await pilot.pause()
+        build = app.config.builds[0]
         app.query_one("#add-profile", Button).press()
         await pilot.pause()
-        form = app.screen
-        print("screen:", type(form).__name__)
-        assert isinstance(form, ProfileForm), form
-        assert form._editing is None
-        form._close(None)
-        await pilot.pause()
-    print("add profile button ok")
+        # No modal dialog: the draft is appended straight away.
+        assert app.screen is app.screen_stack[0], "a dialog opened"
+        assert len(build.profiles) == 3, [p.name for p in build.profiles]
+        new = build.profiles[-1]
+        assert new.name == "profile", new.name
+        # The new draft is selected and its name field is focused for typing.
+        name_input = app.query_one("#detail-name", Input)
+        assert name_input.has_focus, "name field not focused"
+        assert name_input.value == "profile", name_input.value
+    print("add profile inline ok")
 
 
 async def test_double_click_opens_editor(tmp: Path) -> None:
@@ -250,7 +254,7 @@ async def main(tmp: Path) -> None:
     await test_unfocused_list_is_not_darkened(tmp / "a2")
     await test_build_switch_keeps_each_builds_profile(tmp / "a3")
     await test_add_buttons_reuse_actions(tmp / "b")
-    await test_add_profile_button_opens_form(tmp / "c")
+    await test_add_profile_button_is_inline(tmp / "c")
     await test_double_click_opens_editor(tmp / "d")
     await test_editing_a_profile_saves_in_place(tmp / "e")
     await test_double_click_on_button_does_not_edit(tmp / "f")
