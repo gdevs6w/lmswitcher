@@ -126,11 +126,18 @@ class ConsolePanel(Vertical):
                 tab.status = status
                 changed = True
             # Follow the log as soon as it exists (the file may appear a moment
-            # after the process) and notice a restart that truncated it.
-            rotated = bool(path and self._offset_now(path) < tab.offset)
-            if path != tab.path or rotated:
+            # after the process) and notice a restart that truncated it. A
+            # truncation appends the fresh tail; it never wipes what the tab
+            # already shows, and only a genuinely different file starts over.
+            if path and path != tab.path:
                 tab.path = path
                 tab.lines = [shorten(line) for line in initial]
+                tab.offset = self._offset_now(path)
+                changed = True
+                active_changed |= key == self.active
+            elif path and self._offset_now(path) < tab.offset:
+                tab.lines.extend(shorten(line) for line in initial)
+                del tab.lines[:-BUFFER_LINES]
                 tab.offset = self._offset_now(path)
                 changed = True
                 active_changed |= key == self.active
@@ -163,15 +170,6 @@ class ConsolePanel(Vertical):
         if key not in self.tabs:
             self.tabs[key] = ConsoleTab(key=key, label=label)
             self._render_bar()
-
-    def clear_tab(self, key: str) -> None:
-        tab = self.tabs.get(key)
-        if tab is None:
-            return
-        tab.lines.clear()
-        tab.offset = self._offset_now(tab.path)
-        if key == self.active:
-            self._body().clear()
 
     def set_status(self, key: str, status: BuildStatus | None) -> None:
         """Update just the dot on a tab, without touching its buffer."""

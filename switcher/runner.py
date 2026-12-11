@@ -324,6 +324,10 @@ class ServerProcess:
         self.engine_log: Path | None = None
         #: File `_pump` tails: the engine log, else the captured stdout.
         self.tail_path: Path | None = None
+        #: Captured stdout/stderr. Tailed as well, because startup errors (an
+        #: argument the binary rejects, a model it cannot open) land here even
+        #: when the engine also has its own `--log-file`.
+        self.capture_path: Path | None = None
         #: Command line used to launch, kept for display.
         self.command_argv: list[str] = []
         #: Where `_pump` starts reading the tail file (0 for a fresh capture).
@@ -429,6 +433,7 @@ class ServerProcess:
             else None
         )
         capture = self._capture_path()
+        self.capture_path = capture
         capture.parent.mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(OSError):
             capture.unlink(missing_ok=True)
@@ -475,10 +480,16 @@ class ServerProcess:
             return
         path = self.tail_path
         offset = self._tail_start
+        capture = self.capture_path if self.capture_path != path else None
+        capture_offset = 0
         while proc.poll() is None:
+            if capture is not None:
+                capture_offset = self._read_new(capture, capture_offset)
             if path is not None:
                 offset = self._read_new(path, offset)
             time.sleep(0.1)
+        if capture is not None:
+            self._read_new(capture, capture_offset, final=True)
         if path is not None:
             self._read_new(path, offset, final=True)
         code = proc.returncode

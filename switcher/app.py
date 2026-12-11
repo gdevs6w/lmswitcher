@@ -3535,10 +3535,8 @@ class SwitcherApp(App):
                 self._starting = False
         if self.server is not server or not self.is_mounted:
             return
-        # The process is up, so this is genuinely a fresh run: clear the tab now,
-        # not before the attempt, then replay the startup lines.
-        console = self._console()
-        console.clear_tab(f"build:{server.build.name}")
+        # The process is up. Never clear the tab: the next run appends to the
+        # previous output, so a crash's log stays readable.
         self._log(f"$ starting {server.build.name} / {server.profile.name}")
         self._log(f"$ {describe_command(cmd)}")
         self._log(f"started (pid {server.pid})")

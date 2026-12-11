@@ -176,6 +176,32 @@ async def test_tab_disappears_when_build_stops(tmp: Path) -> None:
     print("tab removed ok")
 
 
+async def test_truncated_log_appends_instead_of_clearing(tmp: Path) -> None:
+    """A restarted engine truncates its log; the tab keeps what it showed."""
+    app = SwitcherApp()
+    app.config = Config(builds=[fake_build("alpha", tmp, 18100)])
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        panel = app.query_one(ConsolePanel)
+        log = tmp / "alpha.log"
+        log.write_text("old run output\n", encoding="utf-8")
+        await scan(app, pilot, [server("alpha", 18100, str(log))])
+        tab = panel.tabs["build:alpha"]
+        assert tab.lines == ["old run output"], tab.lines
+
+        # Restart: the engine truncates the log and writes a shorter file.
+        log.write_text("new\n", encoding="utf-8")
+        await scan(app, pilot, [server("alpha", 18100, str(log))])
+        for _ in range(100):
+            if len(tab.lines) > 1:
+                break
+            await asyncio.sleep(0.05)
+            await pilot.pause()
+        print("after truncation:", tab.lines)
+        assert tab.lines == ["old run output", "new"], tab.lines
+    print("truncated log keeps history ok")
+
+
 async def test_switcher_tab_gets_app_output(tmp: Path) -> None:
     app = SwitcherApp()
     app.config = Config()
@@ -261,6 +287,7 @@ async def main(tmp: Path) -> None:
     await test_click_switches_tab(tmp / "c")
     await test_tab_attaches_log_when_it_appears(tmp / "c2")
     await test_tab_disappears_when_build_stops(tmp / "d")
+    await test_truncated_log_appends_instead_of_clearing(tmp / "d2")
     await test_switcher_tab_gets_app_output(tmp / "e")
     await test_switching_keeps_scrollback(tmp / "f")
     await test_long_lines_are_capped_for_the_pane(tmp / "g")
