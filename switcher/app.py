@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -28,6 +29,7 @@ from textual.widgets import (
 )
 from textual.widgets.option_list import Option
 
+from . import proxy
 from .config import Build, Config, Profile, load_config, save_config
 from .consoles import APP_KEY, ConsolePanel, initial_tail
 from .discovery import discover, discover_with, list_binaries, resolve_binary
@@ -60,10 +62,19 @@ from .processes import (
     list_servers,
     profile_for_server,
     profile_port,
+    read_tail,
     stop_process,
 )
 from .processes_screen import ProcessesScreen
-from .runner import ServerProcess, build_argv, describe_command, plan, resolve_engine_spec
+from .quickpick import rows as quick_rows
+from .runner import (
+    ServerProcess,
+    build_argv,
+    describe_command,
+    plan,
+    port_of,
+    resolve_engine_spec,
+)
 from .spec import (
     LaunchSpec,
     iter_flags,
@@ -293,9 +304,17 @@ def _profile_key(profile: Profile) -> str:
     return str(id(profile))
 
 
-def _profile_markup(profile: Profile) -> str:
+#: Key of the "all" entry at the top of the build list; it is not a build.
+ALL_ROW_KEY = "\0all"
+#: Selection memory key for the flat, all-builds profile list.
+ALL_SELECTION = "\0all-profiles"
+
+
+def _profile_markup(profile: Profile, build_name: str | None = None) -> str:
     """The profile row, laid out like a build row: name on top, details below."""
     detail = _profile_detail(profile)
+    if build_name:
+        detail = f"{build_name} · {detail}"
     if len(detail) > 80:
         detail = detail[:77] + "..."
     return f"[bold]{escape(profile.name)}[/]\n[#8b949e]{escape(detail)}[/]"
@@ -843,7 +862,7 @@ class ProfileForm(ModalScreen[Profile | None]):
     def _submit(self) -> None:
         if self._done:
             return
-        name = self.query_one("#name", Input).value.strip()
+        name = self.query_one("#name", Input).value
         if not name:
             self.notify("Name is required", severity="error")
             return
@@ -1105,6 +1124,32 @@ class PathPicker(ModalScreen[str | None]):
 class ParamRow(Horizontal):
     """One engine argument: a flag plus a type-aware editor."""
 
+    BINDINGS = [
+        # The per-row tools are not in the Tab chain (they are skipped in
+        # `compose`); these keys keep them reachable while an input is focused.
+        # Which of them the footer shows depends on the row; see
+        # `_sync_tool_bindings`.
+        Binding("ctrl+f", "toggle_favorite", "Favorite"),
+        Binding("ctrl+p", "pick_path", "Pick path"),
+    ]
+
+    def _sync_tool_bindings(self) -> None:
+        """Show only the shortcuts this row's editor actually has."""
+        visible = {
+            "toggle_favorite": not self._setting,
+            "pick_path": self._takes_path(),
+        }
+        changed = False
+        for key, bindings in self._bindings.key_to_bindings.items():
+            updated = [
+                replace(binding, show=visible[binding.action]) for binding in bindings
+            ]
+            if updated != list(bindings):
+                self._bindings.key_to_bindings[key] = updated
+                changed = True
+        if changed:
+            self.refresh_bindings()
+
     def __init__(
         self,
         flag: str,
@@ -1127,6 +1172,7 @@ class ParamRow(Horizontal):
         self._fav_button: Button | None = None
         self._name_label: Label | None = None
         self._tools_visible = False
+        self._sync_tool_bindings()
 
     def _title(self) -> str:
         """The label text: the flag, plus its short help when it fits."""
@@ -1142,10 +1188,18 @@ class ParamRow(Horizontal):
         if not self._setting:
             # The star lives in a fixed-width column of its own, so hovering a
             # row never shifts the input next to it.
-            self._fav_button = Button("★" if self._favorite else "☆", classes="param-fav")
+            self._fav_button = Button(
+                "★" if self._favorite else "☆",
+                classes="param-fav",
+                tooltip="Favorite (ctrl+f)",
+            )
             # Button ignores a click while its press animation runs (0.2 s),
             # so a quick second click on the star silently did nothing.
             self._fav_button.active_effect_duration = 0
+            # Keyboard navigation must not stop on per-row tools: Tab goes from
+            # one parameter's input straight to the next. The mouse still clicks
+            # the star and the picker.
+            self._fav_button.can_focus = False
             yield self._fav_button
         else:
             yield Static(" ", classes="param-fav-slot")
@@ -1160,8 +1214,11 @@ class ParamRow(Horizontal):
         yield self._input
         # Mounted for every row (the pool re-binds rows), shown only when the
         # flag's declared type is a path: int/float/bool have nothing to browse.
-        self._pick_button = Button("…", classes="param-pick", tooltip="Pick a path")
+        self._pick_button = Button(
+            "…", classes="param-pick", tooltip="Pick a path (ctrl+p)"
+        )
         self._pick_button.active_effect_duration = 0
+        self._pick_button.can_focus = False
         self._pick_button.display = self._takes_path()
         yield self._pick_button
         self._refresh_tools()
@@ -1273,6 +1330,7 @@ class ParamRow(Horizontal):
             self._fav_button.display = not setting
         if self._pick_button is not None:
             self._pick_button.display = self._takes_path()
+        self._sync_tool_bindings()
         self.set_favorite(favorite)
 
     def is_changed(self) -> bool:
@@ -1293,6 +1351,14 @@ class ParamRow(Horizontal):
         current = self._typed_value()
         models = getattr(self.app, "models", [])
         self.app.push_screen(PathPicker(current, models), self._use_path)
+
+    def action_toggle_favorite(self) -> None:
+        if self._fav_button is not None:
+            self._fav_button.press()
+
+    def action_pick_path(self) -> None:
+        if self._pick_button is not None and self._pick_button.display:
+            self._pick_button.press()
 
     def _use_path(self, path: str | None) -> None:
         if not path or self._input is None:
@@ -1428,6 +1494,8 @@ class ProfileDetail(Vertical):
         super().__init__(id="detail", **kwargs)
         self._build: Build | None = None
         self._profile: Profile | None = None
+        #: Build names last placed into the `detail-build` picker.
+        self._build_options: tuple[str, ...] = ()
         self._engine = None
         self._engine_key: str | None = None
         self._rows: list[ParamRow] = []
@@ -1506,6 +1574,9 @@ class ProfileDetail(Vertical):
             yield Button("■ stop", id="detail-stop", variant="error")
         yield Label("name", classes="detail-label")
         yield Input(id="detail-name", compact=True)
+        with Horizontal(id="detail-build-row"):
+            yield Label("build", classes="detail-label", id="detail-build-label")
+            yield Select([], id="detail-build", allow_blank=True, compact=True)
         with Vertical(id="detail-config-box"):
             yield Label("run config", classes="detail-label")
             yield Select([], prompt="select run config", id="detail-config", allow_blank=True)
@@ -1563,6 +1634,12 @@ class ProfileDetail(Vertical):
         box.display = False
         params = self.query_one("#detail-params", VerticalScroll)
         self.query_one("#detail-name", Input).value = profile.name if profile else ""
+        build_select = self.query_one("#detail-build", Select)
+        names = tuple(build.name for build in self.app.config.builds)
+        if names != self._build_options:
+            self._build_options = names
+            build_select.set_options([(name, name) for name in names])
+        build_select.value = build.name if build is not None else Select.NULL
         add_select = self.query_one("#detail-add", Select)
         add_select.set_options([])
         add_select.clear()
@@ -2245,6 +2322,48 @@ class ProfileDetail(Vertical):
             self._preview_timer.stop()
         self._preview_timer = self.set_timer(0.15, self._refresh_command_field)
 
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id != "detail-build":
+            return
+        self._move_profile(event.value)
+
+    def _move_profile(self, target_name: object) -> None:
+        """Move the edited profile to another build, refusing unsafe moves."""
+        build = self._build
+        profile = self._profile
+        if build is None or profile is None or not isinstance(target_name, str):
+            return
+        if target_name == build.name:
+            return
+        app = self.app
+        target = next(
+            (other for other in app.config.builds if other.name == target_name), None
+        )
+        select = self.query_one("#detail-build", Select)
+        if target is None:
+            select.value = build.name
+            return
+        if app._profile_running(build, profile):
+            self.notify(f"Stop {profile.name} before moving it", severity="error")
+            select.value = build.name
+            return
+        if any(other.name == profile.name for other in target.profiles):
+            self.notify(
+                f"{target.name} already has a profile named {profile.name}",
+                severity="error",
+            )
+            select.value = build.name
+            return
+        build.profiles.remove(profile)
+        target.profiles.append(profile)
+        app._profile_selection[target.name] = _profile_key(profile)
+        app._profile_selection.pop(build.name, None)
+        self._build = target
+        save_config(app.config)
+        app._pending_build_select = target.name
+        app._reload_builds()
+        self.notify(f"Moved {profile.name} to {target.name}")
+
     def _copy_command(self) -> None:
         self.app.copy_to_clipboard(self._command_text())
         self.notify("Command copied")
@@ -2329,7 +2448,7 @@ class ProfileDetail(Vertical):
         profile = self._profile
         if profile is None:
             return
-        name = self.query_one("#detail-name", Input).value.strip()
+        name = self.query_one("#detail-name", Input).value
         if not name:
             self.notify("Name is required", severity="error")
             return
@@ -2456,6 +2575,7 @@ class SwitcherApp(App):
     #main > Horizontal { height: 1fr; }
     #builds { width: 30%; margin-right: 1; }
     #profiles { width: 20%; margin-right: 1; }
+    #profile-filter { height: 1; margin-bottom: 1; }
     #detail { width: 1fr; padding: 0 1; }
     #detail-status { color: $text-muted; padding: 0 1; height: 1; }
     #detail-help {
@@ -2471,6 +2591,9 @@ class SwitcherApp(App):
     .detail-hint { color: $text-muted; padding: 0 1; height: auto; }
     #detail-config-box { height: auto; }
     #detail-config { width: 1fr; }
+    #detail-build-row { height: 2; padding: 1 1 0 1; }
+    #detail-build-row .detail-label { width: auto; padding: 0 1 0 0; height: 1; }
+    #detail-build { width: 1fr; }
     #detail-params { height: 1fr; }
     #detail-pool { height: 1fr; }
     #pool-top, #pool-bottom { height: 0; }
@@ -2491,7 +2614,7 @@ class SwitcherApp(App):
         padding: 0; background: transparent; color: $text-muted;
     }
     .param-fav:hover { background: $primary; color: $text; }
-    #detail-param-header { height: 1; padding: 0 1; }
+    #detail-param-header { height: 2; padding: 1 1 0 1; }
     #detail-param-header .detail-label { width: 1fr; padding: 0; height: 1; }
     #detail-toggle, #detail-sort, #detail-copy {
         height: 1; min-height: 1; border: none; padding: 0 1;
@@ -2509,10 +2632,11 @@ class SwitcherApp(App):
     #detail-add-row { height: 1; padding-top: 1; }
     #detail-add { width: 1fr; }
     #detail-add-btn { width: 5; min-width: 5; height: 1; min-height: 1; }
-    #detail-buttons { height: auto; padding-top: 1; align: right middle; }
-    #detail-buttons Button { margin-left: 1; }
+    #detail-buttons { height: 2; padding: 1 1 0 1; align: right middle; }
+    #detail-buttons Button { margin-left: 1; height: 1; min-height: 1; border: none; }
     .pane-header { height: 1; }
     .pane-title { width: 1fr; color: $text-muted; padding: 0 1; }
+    #proxy-state { width: auto; max-width: 30; color: $text-muted; padding: 0 1; }
     .pane-add {
         width: auto; min-width: 7; height: 1; border: none;
         padding: 0 1; background: $surface; color: $text-muted;
@@ -2562,6 +2686,11 @@ class SwitcherApp(App):
         Binding("m", "models", "Models"),
         Binding("p", "processes", "Processes"),
         Binding("w", "apply_flags", "Flags->config"),
+        Binding("x", "toggle_proxy", "Proxy"),
+        Binding("v", "activate_proxy", "Proxy target"),
+        Binding("H", "hotswap", "Hot swap"),
+        Binding("slash", "focus_filter", "Filter"),
+        Binding("escape", "clear_filter", "Clear filter", show=False),
     ]
 
     def __init__(self) -> None:
@@ -2582,6 +2711,11 @@ class SwitcherApp(App):
         self._servers: list[RunningServer] = []
         #: Maps build-list row index -> Build (group headers have None).
         self._build_rows: list[Build | None] = []
+        #: (build, profile) for every visible profile row; the flat list in
+        #: "all" mode, or one build's profiles otherwise.
+        self._profile_rows: list[tuple[Build, Profile]] = []
+        #: Current filter text in the profiles pane (same matching as `-s`).
+        self._profile_query = ""
         #: A build to select after the next rebuild (e.g. the one that took a
         #: deleted build's place). Consumed once by `_render_build_list`.
         self._pending_build_select: str | None = None
@@ -2603,6 +2737,10 @@ class SwitcherApp(App):
         #: Last markup written per build, so the 1 s tick does not repaint
         #: unchanged labels (each update dirties the whole row).
         self._build_markup_text: dict[str, str] = {}
+        #: The newcomer during a zero-downtime swap, before it becomes `server`.
+        self._swap: ServerProcess | None = None
+        #: Last proxy markup written to the builds header.
+        self._proxy_markup: str | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
@@ -2610,6 +2748,7 @@ class SwitcherApp(App):
                 with Vertical(id="builds"):
                     with Horizontal(classes="pane-header"):
                         yield Static("builds", classes="pane-title")
+                        yield Static("", id="proxy-state")
                         yield Button("+ add", id="add-build", classes="pane-add")
                     yield SelectableList(id="build-list")
                 with Vertical(id="profiles"):
@@ -2617,6 +2756,9 @@ class SwitcherApp(App):
                         yield Static("profiles", classes="pane-title")
                         yield Button("+ add", id="add-profile", classes="pane-add")
                         yield Button("clone", id="clone-profile", classes="pane-add")
+                    yield Input(
+                        placeholder="filter (enter runs)", id="profile-filter", compact=True
+                    )
                     yield SelectableList(id="profile-list")
                 yield ProfileDetail()
             yield ConsolePanel()
@@ -2631,6 +2773,8 @@ class SwitcherApp(App):
         self.refresh_tags()
         self.load_models()
         self.refresh_build_health()
+        if self.config.proxy.enabled:
+            self._ensure_proxy()
         self.query_one("#build-list", ListView).focus()
         self.call_after_refresh(self._sync_detail)
 
@@ -2677,10 +2821,26 @@ class SwitcherApp(App):
         with contextlib.suppress(NoMatches):
             self._maybe_regroup_builds()
             self._render_build_rows()
+            self._set_proxy_state()
             console = self._console()
             for build in self.config.builds:
                 console.set_status(f"build:{build.name}", self._status_for(build))
             self._refresh_detail_state()
+
+    def _set_proxy_state(self) -> None:
+        """The header line: the stable port and where it currently points."""
+        settings = self.config.proxy
+        if not settings.enabled:
+            markup = "proxy off"
+        else:
+            active = proxy.active_upstream()
+            target = f"{active.build}/{active.profile}" if active is not None else "-"
+            markup = f"proxy :{settings.listen_port} -> {target}"
+        if markup == self._proxy_markup:
+            return
+        self._proxy_markup = markup
+        with contextlib.suppress(NoMatches):
+            self.query_one("#proxy-state", Static).update(escape(markup))
 
     def _status_for(self, build: Build) -> BuildStatus | None:
         """The honest state of one build, shared by the pane and the tabs.
@@ -2753,6 +2913,9 @@ class SwitcherApp(App):
         with contextlib.suppress(NoMatches):
             self.query_one(ProfileDetail).clear_caches()
         self._render_build_list()
+        # An explicit reload (startup, config change) must leave the pane in
+        # step; only rapid list navigation uses the debounce.
+        self._sync_detail()
 
     def _render_build_list(self) -> None:
         """Running builds first, then the rest in their stable config order."""
@@ -2763,6 +2926,7 @@ class SwitcherApp(App):
             selected.name if selected is not None else None
         )
         self._pending_build_select = None
+        was_all = self._all_selected()
         view = self.query_one("#build-list", SelectableList)
         self._build_labels = {}
         self._build_markup_text = {}
@@ -2800,12 +2964,22 @@ class SwitcherApp(App):
             rows.append((build.name, factory))
             self._build_rows.append(build)
 
+        def all_row() -> None:
+            def factory() -> ListItem:
+                item = ListItem(Label("[bold]all[/]"))
+                item.item_key = ALL_ROW_KEY  # type: ignore[attr-defined]
+                return item
+
+            rows.append((ALL_ROW_KEY, factory))
+            self._build_rows.append(None)
+
+        all_row()
         if running:
             header("running")
             for build in running:
                 build_row(build)
             if rest:
-                header("all")
+                header("other")
         for build in rest:
             build_row(build)
 
@@ -2829,23 +3003,34 @@ class SwitcherApp(App):
             view.index = None
             self._reload_profiles()
             return
-        target = selected_name or (self.config.builds[0].name if self.config.builds else None)
-        index = next(
-            (
-                position
-                for position, build in enumerate(self._build_rows)
-                if build is not None and build.name == target
-            ),
-            None,
-        )
-        if index is None:
-            index = next(
-                position for position, build in enumerate(self._build_rows) if build is not None
+        if was_all:
+            index = 0
+        else:
+            target = selected_name or (
+                self.config.builds[0].name if self.config.builds else None
             )
+            index = next(
+                (
+                    position
+                    for position, build in enumerate(self._build_rows)
+                    if build is not None and build.name == target
+                ),
+                None,
+            )
+            if index is None:
+                index = next(
+                    (
+                        position
+                        for position, build in enumerate(self._build_rows)
+                        if build is not None
+                    ),
+                    0,
+                )
         view.index = index
         selected_build = self._build_rows[index]
-        if selected_build is not None:
-            view.select_key(selected_build.name)
+        view.select_key(
+            ALL_ROW_KEY if selected_build is None else selected_build.name
+        )
         self._reload_profiles()
 
     def _maybe_regroup_builds(self) -> None:
@@ -2916,14 +3101,20 @@ class SwitcherApp(App):
         """One console tab per running build, discovered from live processes."""
         with contextlib.suppress(NoMatches):
             console = self._console()
-            # The build this app spawned streams its own stdout into the tab.
-            owned = self.server is not None and self.server.running
+            # The build this app spawned stays ours even after it exits: its
+            # output is already in the tab (pump + drain). Keying this off
+            # `running` let a process scan re-tail the same log during the crash
+            # race and replace the app's own `$ starting` lines with its tail.
             entries: list[tuple[str, str, str | None, list[str], BuildStatus | None]] = []
             for build in self.config.builds:
                 status = self._status_for(build)
                 if status is None:
                     continue
-                owned_build = owned and self.current_build is build
+                owned_build = (
+                    self.server is not None
+                    and self.current_build is not None
+                    and self.current_build is build
+                )
                 log_path = None
                 if not owned_build:
                     for server in servers:
@@ -2967,14 +3158,24 @@ class SwitcherApp(App):
             return None
         return self._build_rows[view.index]
 
-    def _selected_profile(self) -> Profile | None:
-        build = self._selected_build()
-        if build is None:
-            return None
+    def _all_selected(self) -> bool:
+        """True while the "all" entry at the top of the build list is selected."""
+        if not self._build_rows:
+            return False
+        return self.query_one("#build-list", ListView).index == 0
+
+    def _selected_entry(self) -> tuple[Build | None, Profile | None]:
+        """The build and profile under the cursor, in either list mode."""
         view = self.query_one("#profile-list", ListView)
-        if view.index is None or view.index < 0 or view.index >= len(build.profiles):
-            return None
-        return build.profiles[view.index]
+        index = view.index
+        if index is not None and 0 <= index < len(self._profile_rows):
+            return self._profile_rows[index]
+        if self._all_selected():
+            return None, None
+        return self._selected_build(), None
+
+    def _selected_profile(self) -> Profile | None:
+        return self._selected_entry()[1]
 
     # --------------------------------------------------------- live processes
 
@@ -3021,8 +3222,7 @@ class SwitcherApp(App):
         """Point the right-hand editor at the selected build/profile."""
         with contextlib.suppress(NoMatches):
             detail = self.query_one(ProfileDetail)
-            build = self._selected_build()
-            profile = self._selected_profile()
+            build, profile = self._selected_entry()
             key = (
                 build.name if build is not None else None,
                 _profile_key(profile) if profile is not None else None,
@@ -3035,8 +3235,7 @@ class SwitcherApp(App):
     def _refresh_detail_state(self) -> None:
         with contextlib.suppress(NoMatches):
             detail = self.query_one(ProfileDetail)
-            build = self._selected_build()
-            profile = self._selected_profile()
+            build, profile = self._selected_entry()
             if build is None or profile is None:
                 detail.set_state(False, "select a profile", can_start=False)
                 return
@@ -3085,40 +3284,54 @@ class SwitcherApp(App):
         except NoMatches:
             return
         build = self._selected_build()
-        signature = None
-        if build is not None:
-            signature = (
-                build.name,
-                tuple((id(p), p.name, p.port, p.command, p.config) for p in build.profiles),
+        all_mode = self._all_selected()
+        source = self.config.builds if all_mode else ([build] if build else [])
+        entries = [
+            (row.build, row.profile)
+            for row in quick_rows(source, self._profile_query)
+            if row.kind == "item" and row.build is not None and row.profile is not None
+        ]
+        memory = (
+            ALL_SELECTION if all_mode else (build.name if build is not None else "")
+        )
+        signature = (
+            (
+                memory,
+                self._profile_query,
+                tuple(
+                    (b.name, id(p), p.name, p.port, p.command, p.config)
+                    for b, p in entries
+                ),
             )
+            if all_mode or build is not None
+            else None
+        )
         if signature is not None and signature == self._profiles_shown and view.children:
             self._schedule_detail()
             return
         self._profiles_shown = signature
-        if build is None:
+        self._profile_rows = entries
+        if not entries:
             self._reconcile_profiles(view, [])
-            view.select_key(None)
-            self._schedule_detail()
-            return
-        self._reconcile_profiles(view, build.profiles)
-        profiles = build.profiles
-        if not profiles:
             view.index = None
             view.select_key(None)
             self._schedule_detail()
             return
-        remembered = self._profile_selection.get(build.name)
+        self._reconcile_profiles(view, entries)
+        remembered = self._profile_selection.get(memory)
         selected = next(
-            (profile for profile in profiles if _profile_key(profile) == remembered),
-            profiles[0],
+            ((b, p) for b, p in entries if _profile_key(p) == remembered),
+            entries[0],
         )
-        view.index = profiles.index(selected)
-        key = _profile_key(selected)
+        view.index = entries.index(selected)
+        key = _profile_key(selected[1])
         view.select_key(key)
-        self._profile_selection[build.name] = key
+        self._profile_selection[memory] = key
         self._schedule_detail()
 
-    def _reconcile_profiles(self, view: SelectableList, profiles: list[Profile]) -> None:
+    def _reconcile_profiles(
+        self, view: SelectableList, entries: list[tuple[Build, Profile]]
+    ) -> None:
         """Update the profile rows in place instead of tearing them down.
 
         `clear()` + `append()` per profile made Textual mount brand-new widgets
@@ -3127,26 +3340,34 @@ class SwitcherApp(App):
         single switch. Reusing the mounted `ListItem`s (only their label text and
         key change) drops that to the handful that are genuinely new.
         """
-        entries: list[tuple[object, object]] = []
-        for profile in profiles:
-            markup = _profile_markup(profile)
+        rows: list[tuple[object, object]] = []
+        for build, profile in entries:
+            markup = _profile_markup(profile, self._build_label(build))
 
-            def factory(profile: Profile = profile, markup: str = markup) -> ListItem:
+            def factory(
+                build: Build = build,
+                profile: Profile = profile,
+                markup: str = markup,
+            ) -> ListItem:
                 return self._profile_item(profile, markup)
 
-            entries.append((_profile_key(profile), factory))
+            rows.append((_profile_key(profile), factory))
 
-        items = view.reconcile(entries)
+        items = view.reconcile(rows)
         # The keys survive a rebuild, but a reused row's label must reflect the
         # profile's current text (rename/port/command edits land in the markup).
-        for item, profile in zip(items, profiles, strict=False):
+        for item, (build, profile) in zip(items, entries, strict=False):
             item.item_key = _profile_key(profile)  # type: ignore[attr-defined]
             label = next(
                 (c for c in item.children if c.has_class("profile-row")), None
             )
-            markup = _profile_markup(profile)
+            markup = _profile_markup(profile, self._build_label(build))
             if label is not None and str(label.render()) != markup:
                 label.update(markup)
+
+    def _build_label(self, build: Build) -> str | None:
+        """Show which build a profile belongs to in the flat "all" list."""
+        return build.name if self._all_selected() else None
 
     def _profile_item(self, profile: Profile, markup: str | None = None) -> ListItem:
         """Two lines like a build row; start/stop live in the right pane."""
@@ -3194,15 +3415,12 @@ class SwitcherApp(App):
         return False
 
     def _clicked_profile(self, widget) -> Profile | None:
-        build = self._selected_build()
-        if build is None:
-            return None
         with contextlib.suppress(NoMatches):
             view = self.query_one("#profile-list", ListView)
             for index, item in enumerate(view.children):
                 inside = item is widget or item in widget.ancestors
-                if inside and 0 <= index < len(build.profiles):
-                    return build.profiles[index]
+                if inside and 0 <= index < len(self._profile_rows):
+                    return self._profile_rows[index][1]
         return None
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
@@ -3211,10 +3429,11 @@ class SwitcherApp(App):
                 self._reload_profiles()
         elif event.list_view.id == "profile-list":
             with contextlib.suppress(NoMatches):
-                build = self._selected_build()
                 index = event.list_view.index
-                if build is not None and index is not None and 0 <= index < len(build.profiles):
-                    self._profile_selection[build.name] = _profile_key(build.profiles[index])
+                if index is not None and 0 <= index < len(self._profile_rows):
+                    build, profile = self._profile_rows[index]
+                    memory = ALL_SELECTION if self._all_selected() else build.name
+                    self._profile_selection[memory] = _profile_key(profile)
             if self._detail_timer is not None:
                 self._detail_timer.stop()
             self._schedule_detail()
@@ -3223,6 +3442,51 @@ class SwitcherApp(App):
         if event.list_view.id == "build-list":
             self.query_one("#profile-list", ListView).focus()
         # A profile is started with its own button, not by being selected.
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "profile-filter":
+            return
+        self._profile_query = event.value
+        self._reload_profiles()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        """Enter in the filter starts the highlighted match, like `-s`."""
+        if event.input.id != "profile-filter":
+            return
+        event.stop()
+        self.action_start()
+
+    def on_key(self, event: events.Key) -> None:
+        """Up/down in the filter walk the profile list without leaving it."""
+        focused = self.focused
+        if focused is None or focused.id != "profile-filter":
+            return
+        if event.key not in ("up", "down") or not self._profile_rows:
+            return
+        view = self.query_one("#profile-list", ListView)
+        current = view.index if view.index is not None else 0
+        step = -1 if event.key == "up" else 1
+        view.index = (current + step) % len(self._profile_rows)
+        event.stop()
+        event.prevent_default()
+
+    def action_focus_filter(self) -> None:
+        self.query_one("#profile-filter", Input).focus()
+
+    def action_clear_filter(self) -> None:
+        field = self.query_one("#profile-filter", Input)
+        if field.value:
+            field.value = ""
+        if field.has_focus:
+            self.query_one("#profile-list", ListView).focus()
+
+    def _clear_profile_filter(self) -> None:
+        """Drop the filter so a newly added profile is visible and selectable."""
+        if not self._profile_query:
+            return
+        self._profile_query = ""
+        with contextlib.suppress(NoMatches):
+            self.query_one("#profile-filter", Input).value = ""
 
     def on_paste(self, event: events.Paste) -> None:
         if self.screen is not self.screen_stack[0]:
@@ -3295,6 +3559,7 @@ class SwitcherApp(App):
         if build is None:
             self.notify("Select a build first, then drop the model", severity="warning")
             return
+        self._clear_profile_filter()
         # `--model` is the canonical form for every supported engine.
         for model in models:
             name = model.stem
@@ -3358,6 +3623,7 @@ class SwitcherApp(App):
         if build is None:
             self.notify("Select a build first", severity="warning")
             return
+        self._clear_profile_filter()
         # No dialog: append a draft and drop the caret straight into the name
         # field in the right pane, where the rest is edited inline.
         profile = Profile(name=self._new_profile_name(build))
@@ -3400,11 +3666,10 @@ class SwitcherApp(App):
 
     def action_clone_profile(self) -> None:
         """Copy the selected profile into a new one; the original stays intact."""
-        build = self._selected_build()
+        build, profile = self._selected_entry()
         if build is None:
             self.notify("Select a build first", severity="warning")
             return
-        profile = self._selected_profile()
         if profile is None:
             self.notify("Select a profile to clone", severity="warning")
             return
@@ -3424,12 +3689,12 @@ class SwitcherApp(App):
         self.push_screen(self._profile_form(build, clone, clone=True), handle)
 
     def action_edit_profile(self, profile: Profile | None = None) -> None:
-        build = self._selected_build()
+        build, selected = self._selected_entry()
         if build is None:
             self.notify("Select a build first", severity="warning")
             return
         if profile is None:
-            profile = self._selected_profile()
+            profile = selected
         if profile is None:
             self.notify("Select a profile to edit", severity="warning")
             return
@@ -3474,10 +3739,10 @@ class SwitcherApp(App):
         )
 
     def action_start(self, build: Build | None = None, profile: Profile | None = None) -> None:
-        if build is None:
-            build = self._selected_build()
-        if profile is None:
-            profile = self._selected_profile()
+        if build is None or profile is None:
+            entry_build, entry_profile = self._selected_entry()
+            build = build or entry_build
+            profile = profile or entry_profile
         if build is None:
             self.notify("Select a build first", severity="warning")
             return
@@ -3490,7 +3755,11 @@ class SwitcherApp(App):
         if self._servers_for(build):
             self.notify(f"{build.name} is already running; stop it first", severity="warning")
             return
-        server = ServerProcess(build, profile)
+        server = ServerProcess(
+            build,
+            profile,
+            auto_port=self.config.proxy.enabled and self.config.proxy.auto_port,
+        )
         self.server = server
         self.current_build = build
         self._stopped_by_user = False
@@ -3571,8 +3840,7 @@ class SwitcherApp(App):
 
     def action_apply_flags(self) -> None:
         """Move engine flags a wrapper cannot take into its run config's user_args."""
-        build = self._selected_build()
-        profile = self._selected_profile()
+        build, profile = self._selected_entry()
         if build is None or profile is None:
             self.notify("Select a build and a profile", severity="warning")
             return
@@ -3614,7 +3882,10 @@ class SwitcherApp(App):
 
     def action_stop(self, build: Build | None = None, profile: Profile | None = None) -> None:
         """Stop a build's server, or just one profile's process when given."""
-        build = build or self._selected_build()
+        if build is None or profile is None:
+            entry_build, entry_profile = self._selected_entry()
+            build = build or entry_build
+            profile = profile or entry_profile
         if build is None:
             self.notify("Select a build first", severity="warning")
             return
@@ -3678,8 +3949,7 @@ class SwitcherApp(App):
         self.refresh_build_health()
 
     def action_restart(self) -> None:
-        build = self._selected_build()
-        profile = self._selected_profile()
+        build, profile = self._selected_entry()
         server = self.server
         if server is not None and server.running:
             if build is not None and self.current_build is not build:
@@ -3688,7 +3958,11 @@ class SwitcherApp(App):
             profile = server.profile
             build = server.build
             self.action_stop()
-            server = ServerProcess(build, profile)
+            server = ServerProcess(
+                build,
+                profile,
+                auto_port=self.config.proxy.enabled and self.config.proxy.auto_port,
+            )
             self.server = server
             self.current_build = build
             self._stopped_by_user = False
@@ -3718,6 +3992,197 @@ class SwitcherApp(App):
         self._servers = [server for server in self._servers if server.pid not in set(pids)]
         self.action_start(build, profile)
 
+    # ------------------------------------------------------------ proxy/swap
+
+    def _profile_command_port(self, build: Build, profile: Profile) -> int:
+        """The `--port` the profile's own command asks for, else 0."""
+        _engine, spec = plan(build, profile)
+        return port_of(spec)
+
+    def _live_target(self, build: Build, profile: Profile) -> tuple[int, list[str]] | None:
+        """Port and command line of the running server this profile names."""
+        server = self.server
+        if (
+            server is not None
+            and server.running
+            and self.current_build is build
+            and server.profile is profile
+            and server.port
+        ):
+            return server.port, server.command_argv
+        live = self._profile_server(build, profile)
+        if live is not None and live.port:
+            return live.port, live.cmdline
+        return None
+
+    def action_toggle_proxy(self) -> None:
+        settings = self.config.proxy
+        settings.enabled = not settings.enabled
+        save_config(self.config)
+        if settings.enabled:
+            self._log("[proxy] starting...")
+            self._ensure_proxy()
+        else:
+            self._log("[proxy] disabled")
+            self._stop_proxy_daemon()
+            self.notify("Proxy disabled")
+        self._set_status()
+
+    @work(exclusive=True, group="proxy")
+    async def _ensure_proxy(self) -> None:
+        try:
+            pid, url = await asyncio.to_thread(proxy.spawn_proxy, self.config)
+        except Exception as exc:
+            self.config.proxy.enabled = False
+            await asyncio.to_thread(save_config, self.config)
+            if self.is_mounted:
+                self._log(f"[proxy] cannot start: {exc}")
+                self.notify(f"Proxy failed: {exc}", severity="error", timeout=8)
+                self._set_status()
+            return
+        if not self.is_mounted:
+            return
+        self._log(f"[proxy] {url} (pid {pid})")
+        self.notify(f"Proxy on {url}")
+        self._set_status()
+
+    @work(exclusive=True, group="proxy-stop")
+    async def _stop_proxy_daemon(self) -> None:
+        await asyncio.to_thread(proxy.stop_proxy)
+        if self.is_mounted:
+            self._set_status()
+
+    def action_activate_proxy(self) -> None:
+        build, profile = self._selected_entry()
+        if build is None or profile is None:
+            self.notify("Select a profile", severity="warning")
+            return
+        live = self._live_target(build, profile)
+        if live is None:
+            self.notify(f"{profile.name} is not running", severity="warning")
+            return
+        port, cmdline = live
+        upstream = proxy.set_active(
+            build.name,
+            profile.name,
+            port,
+            models=proxy.models_for(profile, profile.config, cmdline),
+        )
+        self._log(f"[proxy] active {upstream.label}")
+        self.notify(f"Proxy -> {upstream.label}")
+        self._set_status()
+
+    def action_hotswap(self) -> None:
+        build, profile = self._selected_entry()
+        if build is None or profile is None:
+            self.notify("Select a profile", severity="warning")
+            return
+        if not self.config.proxy.enabled:
+            self.notify("Enable the proxy first (x)", severity="warning")
+            return
+        if self._swap is not None and self._swap.running:
+            self.notify("A swap is already in progress", severity="warning")
+            return
+        if self._live_target(build, profile) is not None:
+            self.action_activate_proxy()
+            return
+        if self._profile_command_port(build, profile):
+            self.notify(
+                "This profile pins --port; remove it to hot-swap",
+                severity="warning",
+                timeout=8,
+            )
+            return
+        self._hotswap(build, profile)
+
+    @work(exclusive=True, group="swap")
+    async def _hotswap(self, build: Build, profile: Profile) -> None:
+        previous = proxy.active_upstream()
+        old_owned = self.server if self.server is not None and self.server.running else None
+        newcomer = ServerProcess(build, profile, auto_port=True)
+        newcomer.detach()
+        self._swap = newcomer
+        self._log(f"$ hot swap: starting {profile.name}")
+        self.notify(f"Hot swap: starting {profile.name}...")
+        try:
+            await asyncio.to_thread(newcomer.start)
+        except Exception as exc:
+            self._swap = None
+            self._log(f"$ hot swap failed: {exc}")
+            self.notify(f"Hot swap failed: {exc}", severity="error", timeout=8)
+            return
+        deadline = time.monotonic() + self.config.proxy.startup_timeout
+        healthy = False
+        while time.monotonic() < deadline:
+            if not newcomer.running:
+                break
+            if await newcomer.health_async():
+                healthy = True
+                break
+            await asyncio.sleep(0.75)
+        if not healthy:
+            reason = "did not become healthy"
+            if newcomer.tail_path is not None:
+                lines, _ = await asyncio.to_thread(read_tail, str(newcomer.tail_path), 20)
+                if lines:
+                    reason = lines[-1]
+            await asyncio.to_thread(newcomer.stop)
+            self._swap = None
+            self._log(f"$ hot swap failed: {reason}")
+            self.notify(f"Hot swap failed: {reason}", severity="error", timeout=8)
+            return
+        upstream = proxy.set_active(
+            build.name,
+            profile.name,
+            newcomer.port,
+            models=proxy.models_for(profile, profile.config, newcomer.command_argv),
+        )
+        self._log(f"[proxy] active {upstream.label}")
+        self._promote_swap(newcomer, build)
+        if self.config.proxy.stop_old_on_swap:
+            await self._stop_replaced(newcomer.port, old_owned, previous)
+        if not self.is_mounted:
+            return
+        self.notify(f"Swapped to {profile.name}")
+        self._set_status()
+        self.refresh_build_health()
+
+    def _promote_swap(self, newcomer: ServerProcess, build: Build) -> None:
+        """Make the healthy newcomer the app's server and show its log."""
+        self._swap = None
+        self.server = newcomer
+        self.current_build = build
+        self._stopped_by_user = False
+        self._starting = False
+        self._health = True
+        self._exited = False
+        self._log_lines = 0
+        self._last_log_tail = []
+        newcomer.attach()
+        console = self._console()
+        console.ensure(f"build:{build.name}", build.name)
+        console.select(f"build:{build.name}")
+        self._log(f"$ {describe_command(newcomer.command_argv)}")
+
+    async def _stop_replaced(
+        self,
+        new_port: int,
+        old_owned: ServerProcess | None,
+        previous: proxy.Upstream | None,
+    ) -> None:
+        ports = {old_owned.port} if old_owned is not None and old_owned.running else set()
+        if previous is not None:
+            ports.add(previous.port)
+        ports.discard(new_port)
+        for port in ports:
+            if old_owned is not None and old_owned.port == port and old_owned.running:
+                await asyncio.to_thread(old_owned.stop)
+                continue
+            for server in list(self._servers):
+                if server.port == port:
+                    await asyncio.to_thread(stop_process, server.pid)
+                    break
+
     def action_refresh_tags(self) -> None:
         build = self._selected_build()
         if build is None:
@@ -3734,10 +4199,9 @@ class SwitcherApp(App):
         to the first row: pressing delete twice would then delete a different
         item than the one the user was looking at.
         """
-        build = self._selected_build()
+        build, profile = self._selected_entry()
         if build is None:
             return
-        profile = self._selected_profile()
         if profile is not None and profile in build.profiles:
             index = build.profiles.index(profile)
             build.profiles.remove(profile)
@@ -3747,7 +4211,9 @@ class SwitcherApp(App):
                 self._profile_selection[build.name] = _profile_key(chosen)
             else:
                 self._profile_selection.pop(build.name, None)
-        elif build in self.config.builds:
+            if self._all_selected():
+                self._profile_selection.pop(ALL_SELECTION, None)
+        elif not self._all_selected() and build in self.config.builds:
             index = self.config.builds.index(build)
             self.config.builds.remove(build)
             self._profile_selection.pop(build.name, None)

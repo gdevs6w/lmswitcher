@@ -37,9 +37,13 @@ def cmd_list(_: argparse.Namespace) -> int:
     return 0
 
 
-def _run_selected(build, profile) -> int:
+def _auto_port(config) -> bool:
+    return config.proxy.enabled and config.proxy.auto_port
+
+
+def _run_selected(build, profile, *, auto_port: bool = False) -> int:
     """Run one profile attached to this console; Ctrl+C stops the server."""
-    server = ServerProcess(build, profile)
+    server = ServerProcess(build, profile, auto_port=auto_port)
     try:
         cmd = server.start()
     except Exception as exc:
@@ -64,7 +68,7 @@ def cmd_run(ns: argparse.Namespace) -> int:
     except KeyError as exc:
         print(exc.args[0], file=sys.stderr)
         return 2
-    return _run_selected(build, profile)
+    return _run_selected(build, profile, auto_port=_auto_port(config))
 
 
 def cmd_quick(ns: argparse.Namespace) -> int:
@@ -95,7 +99,7 @@ def cmd_quick(ns: argparse.Namespace) -> int:
                 # duplicate, just point at the stop key.
                 notice = f"{profile.name} is already running — press del to stop it"
                 continue
-            run_attached(build, profile)
+            run_attached(build, profile, auto_port=_auto_port(config))
             continue
         if server is None and live is not None:
             # Already running (possibly from another session): don't spawn a
@@ -104,8 +108,85 @@ def cmd_quick(ns: argparse.Namespace) -> int:
             continue
         # Re-open a running server instead of spawning a duplicate; quitting the
         # view leaves the server running.
-        server = run_view(build, profile, server=server)
+        server = run_view(
+            build, profile, server=server, auto_port=_auto_port(config)
+        )
         running[key] = server
+
+
+def cmd_proxy(ns: argparse.Namespace) -> int:
+    from . import proxy
+
+    config = load_config()
+    if ns.action == "run":
+        return proxy.serve(config, host=ns.host, port=ns.port)
+    if ns.action == "start":
+        try:
+            pid, url = proxy.spawn_proxy(config)
+        except RuntimeError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        print(f"proxy {url} (pid {pid})")
+        return 0
+    if ns.action == "stop":
+        print("proxy stopped" if proxy.stop_proxy() else "proxy is not running")
+        return 0
+    if ns.action == "status":
+        return proxy_status(config)
+    if ns.action == "use":
+        return proxy_use(config, ns.build, ns.profile)
+    print(f"unknown proxy action: {ns.action}", file=sys.stderr)
+    return 2
+
+
+def proxy_status(config) -> int:
+    from . import proxy
+
+    pid = proxy.running_proxy_pid()
+    print(f"enabled: {'yes' if config.proxy.enabled else 'no'}")
+    print(f"listen:  {proxy.proxy_url(config)}")
+    print(f"daemon:  {'pid ' + str(pid) if pid else 'not running'}")
+    active = proxy.active_upstream()
+    print(f"active:  {active.label if active else '-'}")
+    routes = proxy.live_upstreams(config)
+    if not routes:
+        print("servers: none")
+        return 0
+    print("servers:")
+    for route in routes:
+        models = ", ".join(route.models) or "-"
+        print(f"    {route.label}  models: {models}")
+    return 0
+
+
+def proxy_use(config, build_name: str, profile_name: str) -> int:
+    from . import proxy
+    from .processes import list_servers, profile_for_server
+
+    if not build_name or not profile_name:
+        print("use needs --build and --profile", file=sys.stderr)
+        return 2
+    try:
+        build = find_build(config, build_name)
+        profile = find_profile(build, profile_name)
+    except KeyError as exc:
+        print(exc.args[0], file=sys.stderr)
+        return 2
+    for server in list_servers(config):
+        if server.build_name != build.name or not server.port:
+            continue
+        if profile_for_server(build, server) is not profile:
+            continue
+        upstream = proxy.set_active(
+            build.name,
+            profile.name,
+            server.port,
+            models=proxy.models_for(profile, profile.config, server.cmdline),
+        )
+        print(f"active: {upstream.label}")
+        return 0
+    print(f"{build.name} / {profile.name} is not running", file=sys.stderr)
+    return 2
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -135,6 +216,20 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("build")
     p_run.add_argument("profile")
     p_run.set_defaults(func=cmd_run)
+
+    p_proxy = sub.add_parser("proxy", help="Run or control the hot-swap proxy")
+    p_proxy.add_argument(
+        "action",
+        nargs="?",
+        default="run",
+        choices=("run", "start", "stop", "status", "use"),
+        help="run (foreground), start/stop (detached), status, use",
+    )
+    p_proxy.add_argument("--host", default=None, help="listen host (default: config)")
+    p_proxy.add_argument("--port", type=int, default=None, help="listen port (default: config)")
+    p_proxy.add_argument("--build", default="", help="build for `use`")
+    p_proxy.add_argument("--profile", default="", help="profile for `use`")
+    p_proxy.set_defaults(func=cmd_proxy)
 
     ns = parser.parse_args(argv)
     if ns.select is not None:

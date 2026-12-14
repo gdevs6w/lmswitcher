@@ -126,16 +126,15 @@ class ConsolePanel(Vertical):
                 tab.status = status
                 changed = True
             # Follow the log as soon as it exists (the file may appear a moment
-            # after the process) and notice a restart that truncated it. A
-            # truncation appends the fresh tail; it never wipes what the tab
-            # already shows, and only a genuinely different file starts over.
-            if path and path != tab.path:
+            # after the process), switch to a different one, and notice a
+            # restart that truncated it. All of these *append* the fresh tail:
+            # an already-visible tab never loses what it showed, because the app
+            # writes there too (`$ starting`, the command, the exit line).
+            attached = bool(path) and (
+                path != tab.path or self._offset_now(path) < tab.offset
+            )
+            if attached:
                 tab.path = path
-                tab.lines = [shorten(line) for line in initial]
-                tab.offset = self._offset_now(path)
-                changed = True
-                active_changed |= key == self.active
-            elif path and self._offset_now(path) < tab.offset:
                 tab.lines.extend(shorten(line) for line in initial)
                 del tab.lines[:-BUFFER_LINES]
                 tab.offset = self._offset_now(path)

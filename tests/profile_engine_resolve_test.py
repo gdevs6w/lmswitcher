@@ -53,7 +53,7 @@ async def main(tmp: Path) -> None:
         await pilot.pause()
         app._reload_builds()
         await pilot.pause()
-        app.query_one("#build-list").index = 0
+        app.query_one("#build-list").index = 1
         await pilot.pause()
 
         # The add action is inline now; open the form directly to check that an

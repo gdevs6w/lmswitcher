@@ -56,7 +56,7 @@ async def test_paste_command_opens_filled_form(tmp: Path) -> None:
         await pilot.pause()
         app._reload_builds()
         await pilot.pause()
-        app.query_one("#build-list").index = 0
+        app.query_one("#build-list").index = 1
         await pilot.pause(0.05)
 
         app.post_message(

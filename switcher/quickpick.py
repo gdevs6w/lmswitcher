@@ -204,6 +204,7 @@ def _wrap(text: str, width: int) -> list[str]:
 def _draw_run(
     build: Build,
     profile: Profile,
+    port: int,
     cmd_lines: list[str],
     tail: list[str],
     cols: int,
@@ -211,7 +212,7 @@ def _draw_run(
     status: str,
 ) -> None:
     """Redraw the fixed run frame in place: no scrolling, no flooding."""
-    header = f"{build.name} / {profile.name}  :{profile.port}"
+    header = f"{build.name} / {profile.name}  :{port}"
     width = max(1, cols - 1)  # keep one column free so lines never auto-wrap
     frame = [
         header,
@@ -230,7 +231,7 @@ def _draw_run(
     sys.stdout.flush()
 
 
-def run_view(build: Build, profile: Profile, server=None):
+def run_view(build: Build, profile: Profile, server=None, *, auto_port: bool = False):
     """Show a profile inside one fixed frame with the live log tail.
 
     Starts `server` when none is given. Returns on quit (the server keeps
@@ -241,7 +242,7 @@ def run_view(build: Build, profile: Profile, server=None):
 
     reattach = server is not None
     if server is None:
-        server = ServerProcess(build, profile)
+        server = ServerProcess(build, profile, auto_port=auto_port)
     else:
         server.attach()
 
@@ -309,7 +310,14 @@ def run_view(build: Build, profile: Profile, server=None):
                     tail_max = max(1, height - len(cmd_lines) - 3)
                     if failure:
                         _draw_run(
-                            build, profile, cmd_lines, [], cols, height, "start failed"
+                            build,
+                            profile,
+                            server.port,
+                            cmd_lines,
+                            [],
+                            cols,
+                            height,
+                            "start failed",
                         )
                         while _poll_key(0.1) not in ("\x03", "\x1b", "q", "\r"):
                             pass
@@ -383,6 +391,7 @@ def run_view(build: Build, profile: Profile, server=None):
                     _draw_run(
                         build,
                         profile,
+                        server.port,
                         cmd_lines,
                         history[anchor : anchor + tail_max],
                         cols,

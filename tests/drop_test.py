@@ -89,7 +89,7 @@ async def test_drop_model_creates_profile(tmp: Path) -> None:
         await pilot.pause()
         app._reload_builds()
         assert await wait_for(pilot, lambda: app.query_one("#build-list").index is not None or True)
-        app.query_one("#build-list").index = 0
+        app.query_one("#build-list").index = 1
         await pilot.pause(0.05)
         app.post_message(Paste(f'"{model}"'))
         assert await wait_for(pilot, lambda: bool(app.config.builds[0].profiles))

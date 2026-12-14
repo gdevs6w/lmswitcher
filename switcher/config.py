@@ -49,11 +49,31 @@ class Build:
 
 
 @dataclass
+class ProxySettings:
+    """The stable front port and the servers behind it.
+
+    `auto_port` makes every launch pick a free port, so a new server can start
+    while the old one still holds the profile's own port. `route` decides how a
+    request picks its upstream: "model" honours the JSON `model` field and falls
+    back to the active server, "active" always uses the active one.
+    """
+
+    enabled: bool = False
+    listen_host: str = "127.0.0.1"
+    listen_port: int = 8080
+    auto_port: bool = True
+    route: str = "model"
+    stop_old_on_swap: bool = True
+    startup_timeout: float = 120.0
+
+
+@dataclass
 class Config:
     builds: list[Build] = field(default_factory=list)
     model_dirs: list[str] = field(default_factory=list)
     #: Favorite flags per engine family, shown above the rest in the editor.
     favorites: dict[str, list[str]] = field(default_factory=dict)
+    proxy: ProxySettings = field(default_factory=ProxySettings)
 
 
 #: Current on-disk shape. v2 made a build "an engine folder + an exe inside it";
@@ -108,6 +128,47 @@ def _build_from_dict(raw: dict) -> Build:
     )
 
 
+def _proxy_from_dict(raw: object) -> ProxySettings:
+    """A `[proxy]` table with per-key fallbacks, so old files keep loading."""
+    defaults = ProxySettings()
+    if not isinstance(raw, dict):
+        return defaults
+
+    def boolean(name: str) -> bool:
+        value = raw.get(name, getattr(defaults, name))
+        return value if isinstance(value, bool) else getattr(defaults, name)
+
+    def integer(name: str) -> int:
+        try:
+            value = int(raw.get(name, getattr(defaults, name)))
+        except (TypeError, ValueError):
+            return getattr(defaults, name)
+        return value if 0 < value < 65536 else getattr(defaults, name)
+
+    def number(name: str) -> float:
+        try:
+            value = float(raw.get(name, getattr(defaults, name)))
+        except (TypeError, ValueError):
+            return getattr(defaults, name)
+        return value if value > 0 else getattr(defaults, name)
+
+    host = raw.get("listen_host", defaults.listen_host)
+    if not isinstance(host, str) or not host.strip():
+        host = defaults.listen_host
+    route = raw.get("route", defaults.route)
+    if route not in ("model", "active"):
+        route = defaults.route
+    return ProxySettings(
+        enabled=boolean("enabled"),
+        listen_host=host.strip(),
+        listen_port=integer("listen_port"),
+        auto_port=boolean("auto_port"),
+        route=route,
+        stop_old_on_swap=boolean("stop_old_on_swap"),
+        startup_timeout=number("startup_timeout"),
+    )
+
+
 def load_config(path: Path | None = None) -> Config:
     path = path or config_path()
     if not path.is_file():
@@ -124,6 +185,7 @@ def load_config(path: Path | None = None) -> Config:
         }
         if isinstance(favorites, dict)
         else {},
+        proxy=_proxy_from_dict(raw.get("proxy", {})),
     )
 
 
@@ -157,6 +219,15 @@ def save_config(config: Config, path: Path | None = None) -> Path:
         "model_dirs": config.model_dirs,
         "favorites": {
             family: list(flags) for family, flags in config.favorites.items() if flags
+        },
+        "proxy": {
+            "enabled": config.proxy.enabled,
+            "listen_host": config.proxy.listen_host,
+            "listen_port": config.proxy.listen_port,
+            "auto_port": config.proxy.auto_port,
+            "route": config.proxy.route,
+            "stop_old_on_swap": config.proxy.stop_old_on_swap,
+            "startup_timeout": config.proxy.startup_timeout,
         },
     }
     path.write_text(tomli_w.dumps(data), encoding="utf-8")

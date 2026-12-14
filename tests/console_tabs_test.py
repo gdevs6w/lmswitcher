@@ -202,6 +202,35 @@ async def test_truncated_log_appends_instead_of_clearing(tmp: Path) -> None:
     print("truncated log keeps history ok")
 
 
+async def test_attaching_a_log_keeps_prior_lines(tmp: Path) -> None:
+    """A process scan attaching a log must append, not replace, the tab."""
+    app = SwitcherApp()
+    app.config = Config(builds=[fake_build("alpha", tmp, 18100)])
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        panel = app.query_one(ConsolePanel)
+        # Let the mount-time scan settle first, so the tab exists and the
+        # background refresh cannot remove it while the log is being attached.
+        await scan(app, pilot, [server("alpha", 18100)])
+        panel.append("build:alpha", ["$ starting alpha", "started (pid 1)"])
+        log = tmp / "alpha.log"
+        log.write_text("engine error\n", encoding="utf-8")
+        await scan(app, pilot, [server("alpha", 18100, str(log))])
+        for _ in range(100):
+            if "engine error" in panel.tabs["build:alpha"].lines:
+                break
+            await asyncio.sleep(0.05)
+            await pilot.pause()
+        lines = panel.tabs["build:alpha"].lines
+        print("after attach:", lines)
+        assert lines == [
+            "$ starting alpha",
+            "started (pid 1)",
+            "engine error",
+        ], lines
+    print("attach keeps prior lines ok")
+
+
 async def test_switcher_tab_gets_app_output(tmp: Path) -> None:
     app = SwitcherApp()
     app.config = Config()
@@ -288,6 +317,7 @@ async def main(tmp: Path) -> None:
     await test_tab_attaches_log_when_it_appears(tmp / "c2")
     await test_tab_disappears_when_build_stops(tmp / "d")
     await test_truncated_log_appends_instead_of_clearing(tmp / "d2")
+    await test_attaching_a_log_keeps_prior_lines(tmp / "d3")
     await test_switcher_tab_gets_app_output(tmp / "e")
     await test_switching_keeps_scrollback(tmp / "f")
     await test_long_lines_are_capped_for_the_pane(tmp / "g")

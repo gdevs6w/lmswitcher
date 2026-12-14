@@ -30,7 +30,7 @@ async def main(tmp: Path) -> None:
         await pilot.pause()
         app._reload_builds()
         await pilot.pause()
-        assert names(app) == ["a", "b", "c"], names(app)
+        assert names(app) == [None, "a", "b", "c"], names(app)
         assert app._selected_build().name == "a"
 
         app._build_status = {"b": BuildStatus(running=True, port=8080)}
@@ -38,7 +38,7 @@ async def main(tmp: Path) -> None:
         app._render_build_list()
         await pilot.pause()
         print("grouped:", names(app))
-        assert names(app) == [None, "b", None, "a", "c"]
+        assert names(app) == [None, None, "b", None, "a", "c"]
         assert app._selected_build().name == "a", "selection follows the build, not the row"
 
         app._build_status = {}
@@ -46,7 +46,7 @@ async def main(tmp: Path) -> None:
         app._render_build_list()
         await pilot.pause()
         print("after stop:", names(app))
-        assert names(app) == ["a", "b", "c"], "b returns to its stable all position"
+        assert names(app) == [None, "a", "b", "c"], "b returns to its stable all position"
     print("build grouping ok")
 
 

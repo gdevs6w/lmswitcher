@@ -74,7 +74,7 @@ async def test_enter_without_profile_warns(tmp: Path) -> None:
         await pilot.pause()
         app._reload_builds()
         await pilot.pause()
-        app.query_one("#build-list", ListView).index = 0
+        app.query_one("#build-list", ListView).index = 1
         await pilot.pause()
         app.action_start()
         assert app.server is None
@@ -100,7 +100,7 @@ async def test_early_exit_reported(tmp: Path) -> None:
         await pilot.pause()
         app._reload_builds()
         await pilot.pause()
-        app.query_one("#build-list", ListView).index = 0
+        app.query_one("#build-list", ListView).index = 1
         await pilot.pause()
         app.action_start()
         assert app.server is not None

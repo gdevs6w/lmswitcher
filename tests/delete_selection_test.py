@@ -76,7 +76,7 @@ async def test_build_delete_moves_to_next(tmp: Path) -> None:
         app._reload_builds()
         await pilot.pause()
 
-        await select(app, pilot, "build-list", 1)  # b1
+        await select(app, pilot, "build-list", 2)  # b1 (row 0 is "all")
         assert app._selected_build().name == "b1"
         app.action_delete()
         await pilot.pause(0.1)
@@ -84,7 +84,7 @@ async def test_build_delete_moves_to_next(tmp: Path) -> None:
         assert [b.name for b in app.config.builds] == ["b0", "b2"], app.config.builds
         assert app._selected_build() is not None, "no build selected after delete"
         assert app._selected_build().name == "b2", app._selected_build().name
-        assert app.query_one("#build-list", ListView).index == 1
+        assert app.query_one("#build-list", ListView).index == 2
 
         # Deleting the last build falls back to the previous (b0).
         app.action_delete()
@@ -92,7 +92,7 @@ async def test_build_delete_moves_to_next(tmp: Path) -> None:
         assert [b.name for b in app.config.builds] == ["b0"], app.config.builds
         assert app._selected_build() is not None
         assert app._selected_build().name == "b0", app._selected_build().name
-        assert app.query_one("#build-list", ListView).index == 0
+        assert app.query_one("#build-list", ListView).index == 1
     print("build delete selection ok")
 
 

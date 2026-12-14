@@ -51,7 +51,8 @@ async def test_app(tmp: Path) -> None:
         await pilot.pause()
         build_list = app.query_one("#build-list")
         profile_list = app.query_one("#profile-list")
-        assert build_list.index == 0, build_list.index
+        # Row 0 is the "all builds" entry; the first real build is row 1.
+        assert build_list.index == 1, build_list.index
         assert profile_list.index == 0, profile_list.index
     print("app compose ok")
 

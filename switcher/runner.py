@@ -27,6 +27,7 @@ from .engines import (
     load_engine_cached,
     workdir_for,
 )
+from .ports import free_port
 from .processes import capture_log_path, check_engine_health, ready_file_path
 from .spec import (
     LaunchSpec,
@@ -234,14 +235,18 @@ def build_argv(
     *,
     prepare: bool = False,
     log_to_file: bool = True,
+    port: int | None = None,
 ) -> list[str]:
     """Expand the engine's command template into an argv list.
 
     `log_to_file` is false for a direct run: the engine writes to the terminal
     we share with it, so redirecting its log to a file would hide the output.
+    `port` overrides the profile's own port (auto-port allocation); it reaches
+    both the wrapper template's `{port}` and the appended `--port`.
     """
     wrapper = find_launcher(engine)
-    port = effective_port(spec, profile)
+    if port is None:
+        port = effective_port(spec, profile)
     values = {
         "binary": str(engine.binary) if engine.binary is not None else "",
         "args": spec.args,
@@ -311,9 +316,13 @@ def project_root(engine: Engine | None) -> Path | None:
 
 
 class ServerProcess:
-    def __init__(self, build: Build, profile: Profile) -> None:
+    def __init__(self, build: Build, profile: Profile, *, auto_port: bool = False) -> None:
         self.build = build
         self.profile = profile
+        #: Pick a free port instead of the profile's (the proxy feature).
+        self.auto_port = auto_port
+        #: The port this run actually used, once `command` resolved it.
+        self._resolved_port = 0
         self.engine: Engine | None = None
         self.spec: LaunchSpec | None = None
         self.proc: subprocess.Popen | None = None
@@ -346,6 +355,8 @@ class ServerProcess:
 
     @property
     def port(self) -> int:
+        if self._resolved_port:
+            return self._resolved_port
         if self.spec is not None:
             port = effective_port(self.spec, self.profile)
             if port:
@@ -367,6 +378,7 @@ class ServerProcess:
     def command(self, *, prepare: bool = False, log_to_file: bool = True) -> list[str]:
         engine, spec = plan(self.build, self.profile)
         self.engine, self.spec = engine, spec
+        self._resolved_port = 0
         self.log_file = None
         self.engine_log = None
         if engine is None:
@@ -375,11 +387,21 @@ class ServerProcess:
                 raise FileNotFoundError(f"{self.build.binary} not found under {self.build.path}")
             return raw
         self._check(engine, spec)
+        # An explicit `--port` in the profile wins: the user asked for that
+        # address, and a hot swap cannot move a server that pins its own port.
+        port = effective_port(spec, self.profile)
+        if self.auto_port and not port_of(spec):
+            port = free_port(port or 8080)
+        self._resolved_port = port
         cmd = build_argv(
-            engine, spec, self.profile, prepare=prepare, log_to_file=log_to_file
+            engine,
+            spec,
+            self.profile,
+            prepare=prepare,
+            log_to_file=log_to_file,
+            port=port,
         )
         if log_to_file:
-            port = effective_port(spec, self.profile)
             self.log_file = _auto_log_file(engine, cmd, port)
         if engine.log_flag:
             self.engine_log = _log_path_in(cmd, engine)
@@ -428,7 +450,7 @@ class ServerProcess:
         cmd = self.command(prepare=True)
         self.command_argv = cmd
         self.ready_file = (
-            _ready_file(self.engine, port_of(self.spec), prepare=True)
+            _ready_file(self.engine, self.port, prepare=True)
             if self.engine is not None and _wrapper_present(self.engine) and self.spec is not None
             else None
         )
@@ -589,7 +611,7 @@ def describe_command(cmd: list[str]) -> str:
     return join_command(cmd)
 
 
-def run_attached(build: Build, profile: Profile) -> int:
+def run_attached(build: Build, profile: Profile, *, auto_port: bool = False) -> int:
     """Run a profile in this terminal instead of behind the detached switcher.
 
     The child shares our stdin/stdout/stderr and our console process group, so
@@ -598,7 +620,7 @@ def run_attached(build: Build, profile: Profile) -> int:
     send the log to the file instead of the screen. Returns the exit status
     (130 when stopped with Ctrl+C).
     """
-    server = ServerProcess(build, profile)
+    server = ServerProcess(build, profile, auto_port=auto_port)
     try:
         cmd = server.command(prepare=True, log_to_file=False)
     except Exception as exc:

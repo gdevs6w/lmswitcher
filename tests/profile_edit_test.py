@@ -86,7 +86,7 @@ async def test_unfocused_list_is_not_darkened(tmp: Path) -> None:
         await pilot.pause()
         app._reload_builds()
         await pilot.pause()
-        build_item = app.query_one("#build-list", ListView).children[0]
+        build_item = app.query_one("#build-list", ListView).children[1]
         profile_view = app.query_one("#profile-list", SelectableList)
         profile_item = profile_view.children[0]
         profile_view.focus()
@@ -117,7 +117,7 @@ async def test_build_switch_keeps_each_builds_profile(tmp: Path) -> None:
         await pilot.pause()
         # Switch to beta: it starts on its own first profile, not row 1.
         build_view.focus()
-        build_view.index = 1
+        build_view.index = 2
         await pilot.pause()
         await asyncio.sleep(0.05)
         await pilot.pause()
@@ -128,7 +128,7 @@ async def test_build_switch_keeps_each_builds_profile(tmp: Path) -> None:
         profile_view.index = 1
         await pilot.pause()
         build_view.focus()
-        build_view.index = 0
+        build_view.index = 1
         await pilot.pause()
         await asyncio.sleep(0.05)
         await pilot.pause()

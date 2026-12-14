@@ -16,7 +16,7 @@ _isolate.self_check()
 
 from textual.widgets import Label, ListItem, ListView  # noqa: E402
 
-from switcher.app import SelectableList, SwitcherApp  # noqa: E402
+from switcher.app import ALL_ROW_KEY, SelectableList, SwitcherApp  # noqa: E402
 from switcher.config import Build, Config  # noqa: E402
 
 
@@ -38,7 +38,7 @@ async def test_double_render_has_no_duplicates() -> None:
         dups = {k: n for k, n in Counter(k for k in keys if k).items() if n > 1}
         print("keys:", keys)
         assert not dups, dups
-        assert keys == ["strata-poly", "llama-b12977"], keys
+        assert keys == [ALL_ROW_KEY, "strata-poly", "llama-b12977"], keys
     print("double render ok")
 
 

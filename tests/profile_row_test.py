@@ -53,7 +53,7 @@ async def test_same_height_as_builds(tmp: Path) -> None:
         await pilot.pause()
         app._reload_builds()
         await pilot.pause()
-        build_item = app.query_one("#build-list", ListView).children[0]
+        build_item = app.query_one("#build-list", ListView).children[1]
         profile_item = app.query_one("#profile-list", ListView).children[0]
         print("build:", build_item.size, "profile:", profile_item.size)
         assert profile_item.size.height == build_item.size.height == 2

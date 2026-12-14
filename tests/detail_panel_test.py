@@ -172,8 +172,19 @@ async def test_add_parameter_from_the_engine_list(tmp: Path) -> None:
         detail = app.query_one(ProfileDetail)
         select = detail.query_one("#detail-add", Select)
         # Every engine flag already has a row; collapsed hides the empty ones,
-        # so "add parameter" offers exactly those hidden rows.
-        offered = [value for _, value in select._options if isinstance(value, str) and value]
+        # so "add parameter" offers exactly those hidden rows. The list is
+        # filled once the pane finishes its debounced load.
+        offered: list[str] = []
+        for _ in range(100):
+            offered = [
+                value
+                for _, value in select._options
+                if isinstance(value, str) and value
+            ]
+            if offered:
+                break
+            await asyncio.sleep(0.02)
+            await pilot.pause()
         print("add offers:", offered[:6], "...", len(offered))
         assert "alias" in offered, offered
         assert all(flag not in detail.visible_flags for flag in offered)
@@ -556,6 +567,13 @@ async def test_star_is_clickable_without_hover(tmp: Path) -> None:
         app._reload_builds()
         await pilot.pause()
         detail = app.query_one(ProfileDetail)
+        # The star has a region only after the pane's first layout pass.
+        for _ in range(100):
+            row = next(row for row in detail._rows if row.flag == "ctx-size")
+            if row._fav_button.region.width > 0:
+                break
+            await pilot.pause()
+            await asyncio.sleep(0.01)
         states: list[bool] = []
         # Straight clicks with no hover and no pause: every one must toggle.
         for _ in range(4):
