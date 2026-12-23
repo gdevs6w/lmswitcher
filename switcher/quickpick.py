@@ -12,93 +12,16 @@ import queue
 import shutil
 import sys
 import threading
+import time
 from contextlib import contextmanager
-from dataclasses import dataclass
 
 from .config import Build, Profile
+from .quickpick_model import Row, _first_item, _move, rows, running_by_profile
 
 HELP = "up/down move  enter run  ctrl+r run here  del stop  type to filter  esc quit"
 
 #: How many log lines the run view keeps scrollable.
 SCROLLBACK = 5000
-
-
-@dataclass
-class Row:
-    kind: str  # "header" | "item"
-    text: str
-    build: Build | None = None
-    profile: Profile | None = None
-
-
-def running_by_profile(builds: list[Build], servers) -> dict[int, object]:
-    """Map each live server to the profile it belongs to.
-
-    Reuses the TUI's own resolution (run config, then model, then a unique
-    port), so the compact picker and the full TUI never disagree.
-    """
-    from .processes import profile_for_server
-
-    by_build = {build.name: build for build in builds}
-    mapping: dict[int, object] = {}
-    for server in servers:
-        build = by_build.get(getattr(server, "build_name", None) or "")
-        if build is None:
-            continue
-        profile = profile_for_server(build, server)
-        if profile is not None:
-            mapping[id(profile)] = server
-    return mapping
-
-
-def rows(
-    builds: list[Build], query: str = "", running: dict[int, object] | None = None
-) -> list[Row]:
-    """Flatten builds into selectable rows, grouped by build.
-
-    A build header is kept when the build itself matches the query (all its
-    profiles show) or when at least one of its profiles matches. Builds with
-    no visible rows are skipped entirely. `running` (id(profile) -> server)
-    marks the profiles whose server is already up.
-    """
-    needle = query.strip().lower()
-    out: list[Row] = []
-    for build in builds:
-        build_hit = not needle or needle in build.name.lower()
-        profiles = [
-            p for p in build.profiles if build_hit or needle in p.name.lower()
-        ]
-        if not profiles:
-            continue
-        tags = f"  [{', '.join(build.tags)}]" if build.tags else ""
-        out.append(Row("header", f"{build.name}{tags}"))
-        for profile in profiles:
-            detail = f":{profile.port}"
-            if profile.config:
-                detail += f"  {profile.config}"
-            marker = ""
-            if running and id(profile) in running:
-                status = getattr(running[id(profile)], "status", "running")
-                marker = f"  ● {status}"
-            out.append(Row("item", f"{profile.name}  {detail}{marker}", build, profile))
-    return out
-
-
-def _first_item(rows: list[Row]) -> int:
-    for i, row in enumerate(rows):
-        if row.kind == "item":
-            return i
-    return 0
-
-
-def _move(rows: list[Row], cursor: int, step: int) -> int:
-    if not rows:
-        return 0
-    i = cursor
-    while True:
-        i = (i + step) % len(rows)
-        if rows[i].kind == "item":
-            return i
 
 
 def _draw(rows: list[Row], cursor: int, query: str, notice: str = "") -> None:
@@ -111,7 +34,7 @@ def _draw(rows: list[Row], cursor: int, query: str, notice: str = "") -> None:
     out.append("")
     for i, row in enumerate(rows):
         if row.kind == "header":
-            out.append(f"\033[1;36m{row.text}\033[0m")
+            out.append(f"\033[1m{row.text}\033[0m")
         elif i == cursor:
             out.append(f" \033[7m> {row.text}\033[0m")
         else:
@@ -146,8 +69,6 @@ def _poll_key(timeout: float = 0.0) -> str | None:
         import msvcrt
 
         if not msvcrt.kbhit():
-            import time
-
             if timeout:
                 time.sleep(timeout)
                 if not msvcrt.kbhit():
@@ -303,6 +224,7 @@ def run_view(build: Build, profile: Profile, server=None, *, auto_port: bool = F
 
             exited = False
             dirty = True
+            last_draw = 0.0
             while True:
                 if not started and ready.is_set():
                     started = True
@@ -319,7 +241,7 @@ def run_view(build: Build, profile: Profile, server=None, *, auto_port: bool = F
                             height,
                             "start failed",
                         )
-                        while _poll_key(0.1) not in ("\x03", "\x1b", "q", "\r"):
+                        while _poll_key(0.05) not in ("\x03", "\x1b", "q", "\r"):
                             pass
                         break
                     if follow:
@@ -327,28 +249,44 @@ def run_view(build: Build, profile: Profile, server=None, *, auto_port: bool = F
                     dirty = True
                 if started and not exited:
                     try:
-                        line = server.lines.get(timeout=0.05)
+                        line = server.lines.get(timeout=0.03)
                     except queue.Empty:
                         line = ""
                     if line is None:
-                        exited = True
-                        history.append("-- server exited --")
-                        if follow:
-                            anchor = max_anchor()
-                        dirty = True
+                        lines = [None]
                     elif line:
-                        history.append(line.rstrip()[:width])
-                        if len(history) > SCROLLBACK:
-                            drop = len(history) - SCROLLBACK
-                            del history[:drop]
-                            if not follow:
-                                anchor = max(0, anchor - drop)
-                        if follow:
-                            anchor = max_anchor()
-                        dirty = True
+                        lines = [line]
+                    else:
+                        lines = []
+                    while line is not None and line != "":
+                        try:
+                            line = server.lines.get_nowait()
+                        except queue.Empty:
+                            break
+                        if line is None:
+                            lines.append(None)
+                            break
+                        lines.append(line)
+                    for item in lines:
+                        if item is None:
+                            exited = True
+                            history.append("-- server exited --")
+                            if follow:
+                                anchor = max_anchor()
+                            dirty = True
+                        else:
+                            history.append(item.rstrip()[:width])
+                            if len(history) > SCROLLBACK:
+                                drop = len(history) - SCROLLBACK
+                                del history[:drop]
+                                if not follow:
+                                    anchor = max(0, anchor - drop)
+                            if follow:
+                                anchor = max_anchor()
+                            dirty = True
                 # When the server has exited (or is still starting) there are no
                 # new lines, so wait a little instead of spinning.
-                key = _poll_key(0.05 if (exited or not started) else 0)
+                key = _poll_key(0.02 if (exited or not started) else 0)
                 if key in ("\x03", "\x1b", "q"):
                     break
                 if key == "s":
@@ -384,7 +322,11 @@ def run_view(build: Build, profile: Profile, server=None, *, auto_port: bool = F
                     follow = True
                     anchor = max_anchor()
                     dirty = True
-                if dirty:
+                # A chatty engine can deliver lines faster than a terminal can
+                # repaint; coalesce to ~30 fps, but react to keys immediately.
+                now = time.monotonic()
+                if dirty and (key or now - last_draw >= 0.03):
+                    last_draw = now
                     status = "starting" if not started else ("exited" if exited else "running")
                     if not follow:
                         status += "  (scrolled: End=follow)"
@@ -420,6 +362,7 @@ def pick(
     stopping run in background threads, so the menu appears and stays responsive
     even on a slow process list. Delete (or Ctrl+K) stops the highlighted server.
     """
+    from . import snapshot
     from .processes import list_servers, stop_process
 
     builds = config.builds
@@ -434,13 +377,13 @@ def pick(
     result: dict[str, list] = {}
     job: list[threading.Thread | None] = [None]
 
-    def start_job(pre=None) -> None:
+    def start_job(pre=None, *, force: bool = False) -> None:
         """Run `pre` (e.g. stop) and then rescan, off the drawing loop."""
 
         def work() -> None:
             if pre is not None:
                 pre()
-            result["servers"] = list_servers(config)
+            result["servers"] = snapshot.servers(config, list_servers, force=force)
 
         job[0] = threading.Thread(target=work, daemon=True)
         job[0].start()
@@ -475,7 +418,7 @@ def pick(
                         )
                     cursor = min(cursor, max(0, len(table) - 1))
                     dirty = True
-                key = _poll_key(0.05)
+                key = _poll_key(0.02)
                 if not key:
                     continue
                 if key in ("\x03", "\x1b", "q"):  # ctrl-c, esc, q
@@ -521,7 +464,7 @@ def pick(
                         notice_text = f"stopping {row.profile.name}..."
                         # Stop, then rescan, in one background job so the scan
                         # doesn't see the process before it is actually gone.
-                        start_job(lambda pid=pid: stop_process(pid))
+                        start_job(lambda pid=pid: stop_process(pid), force=True)
                     dirty = True
                 elif key in ("\x08", "\x7f"):  # backspace
                     if current:

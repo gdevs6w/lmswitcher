@@ -2,6 +2,7 @@
 
 import asyncio
 import tempfile
+import time
 from pathlib import Path
 
 import _isolate
@@ -49,8 +50,14 @@ async def test_form_lists_every_executable(tmp: Path) -> None:
         # Choosing another exe updates the preview and is what gets saved.
         select.value = "strata-q4-lite.exe"
         await pilot.pause()
-        await pilot.pause()
-        preview = str(form.query_one("#path-preview", Static).content)
+        deadline = time.perf_counter() + 10
+        preview = ""
+        while time.perf_counter() < deadline:
+            preview = str(form.query_one("#path-preview", Static).content)
+            if "strata-q4-lite.exe" in preview:
+                break
+            await asyncio.sleep(0.02)
+            await pilot.pause()
         print("preview:", preview)
         assert "strata-q4-lite.exe" in preview, preview
         found = form._discover_for(str(root), form._selected_engine(), "strata-q4-lite.exe")

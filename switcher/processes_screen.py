@@ -7,11 +7,15 @@ import asyncio
 from textual import work
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical
+from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Footer, Label, RichLog, Static
+from textual.widgets import Button, DataTable, Label, RichLog, Static
 
+from . import snapshot
 from .config import Config
+from .consoles import write_lines
+from .formatting import plural
+from .keynav import ArrowFormMixin
 from .processes import (
     RunningServer,
     ScannedBuild,
@@ -23,7 +27,7 @@ from .processes import (
 )
 
 
-class ProcessesScreen(ModalScreen[None]):
+class ProcessesScreen(ArrowFormMixin, ModalScreen[None]):
     BINDINGS = [
         Binding("escape", "close", "Close"),
         Binding("r", "refresh", "Refresh"),
@@ -32,12 +36,10 @@ class ProcessesScreen(ModalScreen[None]):
     ]
 
     CSS = """
-    #proc-box { width: 95%; height: 90%; padding: 1 2; background: $surface; }
-    #proc-title { text-style: bold; padding-bottom: 1; }
     #proc-summary { color: $text-muted; padding-bottom: 1; }
     #proc-table { height: 1fr; background: transparent; }
     #console-title { color: $text-muted; padding: 1 1 0 1; height: auto; }
-    #console { height: 14; background: transparent; }
+    #console { height: 12; background: transparent; }
     #console-cmd { color: $text-muted; padding: 0 1; height: auto; }
     """
 
@@ -54,18 +56,23 @@ class ProcessesScreen(ModalScreen[None]):
         self._console_shown = False
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="proc-box"):
-            yield Label("builds & running servers", id="proc-title")
-            yield Static("scanning...", id="proc-summary")
+        with Vertical(id="proc-box", classes="dialog dialog-wide"):
+            yield Label("builds & running servers", id="proc-title", classes="dialog-title")
+            yield Static("", id="proc-summary")
             yield DataTable(id="proc-table")
             yield Label("", id="console-title")
             yield Static("", id="console-cmd")
-            yield RichLog(id="console", wrap=True, markup=False, highlight=False)
-            with Vertical(classes="dialog-buttons"):
+            yield RichLog(
+                id="console", wrap=True, markup=False, highlight=False, auto_scroll=False
+            )
+            yield Static(
+                "↑↓/Tab — move · r — refresh · c — console · k — kill · Esc — close",
+                classes="dialog-hint",
+            )
+            with Horizontal(classes="dialog-buttons"):
                 yield Button("Refresh", id="refresh")
                 yield Button("Console", id="console-toggle")
                 yield Button("Close", id="close")
-        yield Footer()
 
     def on_mount(self) -> None:
         self.call_after_refresh(self._init)
@@ -80,20 +87,23 @@ class ProcessesScreen(ModalScreen[None]):
         self.refresh_view()
 
     def action_refresh(self) -> None:
-        self.refresh_view()
+        self.refresh_view(force=True)
 
     @work(exclusive=True, group="procscan")
-    async def refresh_view(self) -> None:
+    async def refresh_view(self, force: bool = False) -> None:
         summary = self.query_one("#proc-summary", Static)
-        summary.update("scanning builds and processes...")
-        builds = await asyncio.to_thread(scan_builds, self.config)
-        servers = await asyncio.to_thread(list_servers, self.config)
+        builds, servers = await asyncio.gather(
+            asyncio.to_thread(scan_builds, self.config),
+            asyncio.to_thread(
+                snapshot.servers, self.config, list_servers, force=force
+            ),
+        )
         self.builds, self.servers = builds, servers
         self._render_rows(builds, servers)
         missing = sum(1 for b in builds if not b.found)
         summary.update(
-            f"{len(builds)} build(s) tracked, {missing} missing binary  ·  "
-            f"{len(servers)} server process(es)"
+            f"{plural(len(builds), 'build')} tracked, {missing} missing binary  ·  "
+            f"{plural(len(servers), 'server process', 'server processes')}"
         )
         self._sync_console()
 
@@ -106,17 +116,18 @@ class ProcessesScreen(ModalScreen[None]):
                 build.name,
                 build.engine or "?",
                 "",
-                "ok" if build.found else "missing",
+                "✓ present" if build.found else "✗ missing",
                 "",
             )
         for server in servers:
+            status = f"{'●' if server.port else '○'} {server.status}"
             table.add_row(
                 "server",
                 f"{server.name}  pid {server.pid}",
                 server.build_name or "?",
-                str(server.port or "?"),
-                server.status,
-                "yes" if server.log_path else "-",
+                str(server.port or "—"),
+                status,
+                "log" if server.log_path else "—",
             )
 
     def _selected_pid(self) -> int | None:
@@ -174,12 +185,20 @@ class ProcessesScreen(ModalScreen[None]):
         self._console_path = path
         log = self.query_one("#console", RichLog)
         log.clear()
-        lines, self._console_offset = read_tail(path)
-        for line in lines:
-            log.write(line)
         self._set_console_note(f"following pid {pid}")
         self.query_one("#console-cmd", Static).update(path)
-        self._poll_console()
+        self._open_console_async(pid, path)
+
+    @work(exclusive=True, group="consoletail")
+    async def _open_console_async(self, pid: int, path: str) -> None:
+        lines, offset = await asyncio.to_thread(read_tail, path)
+        if path != self._console_path:
+            return
+        self._console_offset = offset
+        log = self.query_one("#console", RichLog)
+        log.clear()
+        write_lines(log, lines)
+        await self._poll_console(path)
 
     def _set_console_note(self, text: str) -> None:
         self.query_one("#console-title", Label).update(text)
@@ -191,19 +210,20 @@ class ProcessesScreen(ModalScreen[None]):
         if self._console_shown:
             self._sync_console()
 
-    @work(exclusive=True, group="consoletail")
-    async def _poll_console(self) -> None:
+    async def _poll_console(self, path: str) -> None:
         """Append whatever the server wrote since the last look."""
-        while self._console_shown and self._console_path is not None:
-            path, offset = self._console_path, self._console_offset
-            lines, offset = await asyncio.to_thread(read_since, path, offset)
+        while not self._done and self._console_path == path:
+            if not self._console_shown:
+                await asyncio.sleep(0.5)
+                continue
+            offset = self._console_offset
+            lines, new_offset = await asyncio.to_thread(read_since, path, offset)
             if path != self._console_path:
                 return
-            self._console_offset = offset
+            self._console_offset = new_offset
             if lines:
                 log = self.query_one("#console", RichLog)
-                for line in lines:
-                    log.write(line)
+                write_lines(log, lines)
             await asyncio.sleep(1.0)
 
     # ----------------------------------------------------------------- action
@@ -213,9 +233,14 @@ class ProcessesScreen(ModalScreen[None]):
         if pid is None:
             self.notify("Select a server row first", severity="warning")
             return
-        if stop_process(pid):
+        self._kill_selected(pid)
+
+    @work(exclusive=True, group="kill")
+    async def _kill_selected(self, pid: int) -> None:
+        stopped = await asyncio.to_thread(stop_process, pid)
+        if stopped:
             self.notify(f"Stopped pid {pid}")
-            self.refresh_view()
+            self.refresh_view(force=True)
         else:
             self.notify(f"Could not stop pid {pid}", severity="error")
 
@@ -231,7 +256,7 @@ class ProcessesScreen(ModalScreen[None]):
             self.action_close()
 
     def action_close(self) -> None:
-        if self._done:
+        if self._done or not self.is_attached:
             return
         self._done = True
         self._console_path = None

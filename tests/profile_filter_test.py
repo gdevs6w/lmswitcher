@@ -53,7 +53,11 @@ async def main(tmp: Path) -> None:
         app._reload_builds()
         await pilot.pause()
 
-        # "/" focuses the filter; typing narrows the selected build's list.
+        # "/" focuses the filter of the focused pane: enter the profiles pane
+        # first, then type to narrow the selected build's list.
+        await pilot.press("right")
+        await pilot.pause()
+        assert app.focused.id == "profile-list", app.focused
         await pilot.press("slash")
         await pilot.pause()
         assert app.focused.id == "profile-filter", app.focused

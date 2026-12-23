@@ -4,10 +4,8 @@ import asyncio
 import contextlib
 import os
 import queue
-import re
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -25,10 +23,12 @@ from .engines import (
     find_project_root,
     find_python,
     load_engine_cached,
+    preview_engine,
     workdir_for,
 )
+from .logio import capture_log_path, engine_log_path, read_since, ready_file_path
 from .ports import free_port
-from .processes import capture_log_path, check_engine_health, ready_file_path
+from .processes import check_engine_health
 from .spec import (
     LaunchSpec,
     check,
@@ -66,6 +66,15 @@ def engine_for(build: Build) -> Engine | None:
         return None
     explicit = getattr(build, "engine", AUTO_ENGINE) not in (AUTO_ENGINE, "", None)
     return load_engine_cached(spec, build.path, build.binary, explicit)
+
+
+def preview_engine_for(build: Build) -> Engine | None:
+    """Seed-only engine for the first paint: no `--help`/`--version` probe."""
+    spec = resolve_engine_spec(build)
+    if spec is None:
+        return None
+    explicit = getattr(build, "engine", AUTO_ENGINE) not in (AUTO_ENGINE, "", None)
+    return preview_engine(spec, build.path, build.binary, explicit)
 
 
 def _wrapper_present(engine: Engine) -> bool:
@@ -175,8 +184,7 @@ def _log_file(engine: Engine, port: int) -> Path | None:
     """
     if not engine.log_flag:
         return None
-    family = re.sub(r"[^A-Za-z0-9._-]+", "_", engine.family) or "engine"
-    path = Path(tempfile.gettempdir()) / "switcher" / "logs" / f"{family}-{port or 0}.log"
+    path = engine_log_path(engine.family, port)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -504,13 +512,33 @@ class ServerProcess:
         offset = self._tail_start
         capture = self.capture_path if self.capture_path != path else None
         capture_offset = 0
+        # Some engines (llama.cpp among them) write the same log lines both to
+        # stderr and to `--log-file`. Tailing both duplicated every message in
+        # the console, so capture is read only until the engine log starts
+        # growing: after that the log file is the single source. If the engine
+        # dies before logging anything, the final capture read still surfaces
+        # the startup error.
+        capture_only = capture is not None
+        log_start = self._tail_start
+
+        def log_started() -> bool:
+            if path is None:
+                return False
+            try:
+                return path.stat().st_size > log_start
+            except OSError:
+                return False
+
         while proc.poll() is None:
-            if capture is not None:
-                capture_offset = self._read_new(capture, capture_offset)
+            if capture is not None and capture_only:
+                if log_started():
+                    capture_only = False
+                else:
+                    capture_offset = self._read_new(capture, capture_offset)
             if path is not None:
                 offset = self._read_new(path, offset)
             time.sleep(0.1)
-        if capture is not None:
+        if capture is not None and capture_only:
             self._read_new(capture, capture_offset, final=True)
         if path is not None:
             self._read_new(path, offset, final=True)
@@ -525,24 +553,8 @@ class ServerProcess:
 
     def _read_new(self, path: Path, offset: int, *, final: bool = False) -> int:
         """Push whatever the file gained since `offset`; return the new offset."""
-        try:
-            with open(path, "rb") as handle:
-                handle.seek(offset)
-                data = handle.read()
-        except OSError:
-            return offset
-        if not data:
-            return offset
-        end = offset + len(data)
-        text = data.decode("utf-8", "replace")
-        if not final and text and not text.endswith("\n"):
-            # Keep the partial line for the next poll.
-            cut = text.rfind("\n")
-            if cut == -1:
-                return offset
-            text = text[: cut + 1]
-            end = offset + len(text.encode("utf-8"))
-        for line in text.splitlines():
+        lines, end = read_since(str(path), offset, final=final)
+        for line in lines:
             self._emit(line)
         return end
 

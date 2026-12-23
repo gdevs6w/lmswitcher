@@ -12,16 +12,43 @@ merging it over a seed, and expanding the launch template.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import subprocess
+import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .discovery import resolve_binary
+from .engine_paths import (
+    config_port,
+    describe_config,
+    find_configs,
+    find_launcher,
+    find_launcher_for,
+    find_project_root,
+    find_python,
+    read_run_config,
+    workdir_for,
+)
 from .flags import FlagSpec, merge_specs, normalize, parse_help
+from .paths import user_config_file
+
+# Compatibility re-exports: callers historically import path helpers here.
+__all__ = [
+    "config_port",
+    "describe_config",
+    "find_configs",
+    "find_launcher",
+    "find_launcher_for",
+    "find_project_root",
+    "find_python",
+    "read_run_config",
+    "workdir_for",
+]
 
 DATA_DIR = Path(__file__).parent / "data"
 AUTO_ENGINE = "auto"
@@ -136,14 +163,11 @@ class Engine:
 
 _SEEDS: dict[str, dict[str, FlagSpec]] = {}
 _ENGINES: list[EngineSpec] = []
+_LOADED_STAMP: tuple | None = None
 
 
 def _user_config_path() -> Path | None:
-    if os.name == "nt":
-        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
-    else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    path = base / "switcher" / "engines.toml"
+    path = user_config_file("engines.toml")
     return path if path.is_file() else None
 
 
@@ -238,12 +262,30 @@ def _merge_user(data: dict, user: dict) -> dict:
     return merged
 
 
+def _file_stamp(path: Path | None) -> tuple | None:
+    if path is None:
+        return None
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (str(path), stat.st_mtime_ns, stat.st_size)
+
+
+def _data_stamp() -> tuple:
+    return (
+        _file_stamp(DATA_DIR / "engines.toml"),
+        _file_stamp(_user_config_path()),
+    )
+
+
 def _load_all() -> None:
-    global _SEEDS, _ENGINES
+    global _SEEDS, _ENGINES, _LOADED_STAMP
     data = _read_toml(DATA_DIR / "engines.toml")
     user_path = _user_config_path()
     if user_path is not None:
         data = _merge_user(data, _read_toml(user_path))
+    _LOADED_STAMP = _data_stamp()
 
     _SEEDS = {
         seed_name: {normalize(flag): _flag_from_table(flag, table) for flag, table in flags.items()}
@@ -252,22 +294,25 @@ def _load_all() -> None:
     _ENGINES = [_spec_from_table(table) for table in data.get("engine", [])]
 
 
+def _ensure_loaded() -> None:
+    if not _ENGINES or _data_stamp() != _LOADED_STAMP:
+        _load_all()
+
+
 def reload_engines() -> None:
     """Drop cached data so a changed engines.toml is picked up."""
-    global _SEEDS, _ENGINES
-    _SEEDS, _ENGINES = {}, []
+    global _SEEDS, _ENGINES, _LOADED_STAMP
+    _SEEDS, _ENGINES, _LOADED_STAMP = {}, [], None
     all_engines()
 
 
 def all_engines() -> list[EngineSpec]:
-    if not _ENGINES:
-        _load_all()
+    _ensure_loaded()
     return _ENGINES
 
 
 def load_seed(name: str) -> dict[str, FlagSpec]:
-    if not _SEEDS:
-        _load_all()
+    _ensure_loaded()
     return dict(_SEEDS.get(name, {}))
 
 
@@ -328,139 +373,6 @@ def default_binary() -> str:
 
 
 # --------------------------------------------------------------------------- #
-# paths: root, wrapper script, run configs
-# --------------------------------------------------------------------------- #
-
-
-def workdir_for(path: str) -> str:
-    root = Path(path).expanduser()
-    return str(root.parent if root.is_file() else root)
-
-
-def _fill_root(pattern: str, root: Path) -> Path:
-    return Path(pattern.replace("{root}", str(root)).replace("/", os.sep))
-
-
-def find_project_root(start: Path | str, launcher: str) -> Path | None:
-    """Walk up from a build path to the directory the launcher pattern fits.
-
-    A build may point at `terminal/bin` or `terminal/engine-poly`; the wrapper
-    lives at the repository root above them.
-    """
-    if not launcher:
-        return None
-    base = Path(start).expanduser()
-    if base.is_file():
-        base = base.parent
-    for candidate in [base, *base.parents]:
-        try:
-            if _fill_root(launcher, candidate).is_file():
-                return candidate
-        except OSError:
-            continue
-    return None
-
-
-def find_launcher_for(build_path: str | Path, spec: EngineSpec) -> tuple[Path, Path] | None:
-    """The wrapper script and the project root for a build directory."""
-    if not spec.launcher:
-        return None
-    base = Path(build_path).expanduser()
-    if base.is_file():
-        base = base.parent
-    for root in (base, find_project_root(base, spec.launcher)):
-        if root is None:
-            continue
-        path = _fill_root(spec.launcher, root)
-        if path.is_file():
-            return path, root
-    return None
-
-
-def find_launcher(engine: Engine) -> Path | None:
-    """The wrapper script that starts the HTTP server, if this engine has one."""
-    if not engine.launcher or engine.root is None:
-        return None
-    for root in (engine.root, find_project_root(engine.root, engine.launcher)):
-        if root is None:
-            continue
-        path = _fill_root(engine.launcher, root)
-        if path.is_file():
-            return path
-    return None
-
-
-def find_configs(root: Path | str, spec: EngineSpec) -> list[Path]:
-    """Run configs the user can pick for this engine (e.g. strata-*.json)."""
-    if not spec.config_glob:
-        return []
-    base = Path(root).expanduser()
-    roots = [base, find_project_root(base, spec.launcher)]
-    for candidate in roots:
-        if candidate is None:
-            continue
-        pattern = _fill_root(spec.config_glob, candidate)
-        directory = pattern.parent
-        if directory.is_dir():
-            return sorted(directory.glob("*" + (pattern.suffix or ".json")))
-    return []
-
-
-#: (path, mtime_ns, size) -> parsed run config. `config_port`/`describe_config`
-#: sit on the 1 s status tick, and re-reading the same JSON from disk there was
-#: pure waste: the file only changes when the user or setup rewrites it.
-_RUN_CONFIG_CACHE: dict[str, tuple[int, int, dict]] = {}
-
-
-def read_run_config(path: Path) -> dict:
-    """Read a run config's few fields switcher needs; never raises."""
-    key = str(path)
-    try:
-        stat = path.stat()
-    except OSError:
-        _RUN_CONFIG_CACHE.pop(key, None)
-        return {}
-    cached = _RUN_CONFIG_CACHE.get(key)
-    if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
-        return cached[2]
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        data = {}
-    result = data if isinstance(data, dict) else {}
-    _RUN_CONFIG_CACHE[key] = (stat.st_mtime_ns, stat.st_size, result)
-    return result
-
-
-def describe_config(path: Path) -> str:
-    """A one-line label for a run config: display name, model, and port."""
-    data = read_run_config(path)
-    name = data.get("display_name") or data.get("model_name") or path.stem
-    port = data.get("port")
-    port_text = f"  :{port}" if isinstance(port, int) and port else ""
-    return f"{name}{port_text}"
-
-
-def config_port(path: Path) -> int | None:
-    port = read_run_config(path).get("port")
-    return port if isinstance(port, int) and port > 0 else None
-
-
-def find_python(root: Path) -> Path | None:
-    """The project's own venv interpreter, which setup.py creates."""
-    for candidate in (
-        root / "terminal" / ".venv" / "Scripts" / "python.exe",
-        root / "terminal" / ".venv" / "bin" / "python",
-        root / ".venv" / "Scripts" / "python.exe",
-        root / ".venv" / "bin" / "python",
-        root / "python" / "python.exe",
-    ):
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-# --------------------------------------------------------------------------- #
 # probing a concrete binary
 # --------------------------------------------------------------------------- #
 
@@ -474,7 +386,7 @@ def _run(binary: Path, workdir: str, flag: str) -> str:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10,
+            timeout=5,
         )
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -489,8 +401,13 @@ def detect_version(text: str) -> str | None:
     return match.group(1) if match else None
 
 
-def _version_from_files(found: Path, spec: EngineSpec) -> str | None:
+def _version_from_files(
+    found: Path, spec: EngineSpec, help_text: str = ""
+) -> str | None:
     directory = found.parent
+    help_version = detect_version(help_text) if help_text else None
+    if help_version:
+        return help_version
     for name in spec.version_files:
         if name == "--version":
             version = detect_version(_run(found, str(directory), "--version"))
@@ -574,18 +491,23 @@ def _engine_from_spec(
     )
 
 
-def load_engine(
-    spec: EngineSpec, path: str, binary: str | None, explicit: bool = False
+def _build_engine(
+    spec: EngineSpec,
+    path: str,
+    binary: str | None,
+    explicit: bool,
+    found: Path | None,
+    launcher: tuple[Path, Path] | None = None,
 ) -> Engine | None:
-    found = find_binary(spec, path, binary)
-    launcher = find_launcher_for(path, spec)
+    if launcher is None:
+        launcher = find_launcher_for(path, spec)
     if found is None:
         # A wrapper engine (strata) is started by its Python script; the engine
         # binary may live in a subfolder we were not pointed at.
         if launcher is None or not explicit:
             return None
-        script, root = launcher
-        return _engine_from_spec(spec, None, root, spec.seed_specs())
+        _script, root = launcher
+        return _engine_from_spec(spec, None, root, spec.seed_specs(), complete=False)
 
     workdir = workdir_for(path)
     text = _run(found, workdir, "--help")
@@ -612,9 +534,31 @@ def load_engine(
         found,
         root,
         specs,
-        version=_version_from_files(found, spec),
+        version=_version_from_files(found, spec, text),
         complete=complete,
     )
+
+
+def load_engine(
+    spec: EngineSpec, path: str, binary: str | None, explicit: bool = False
+) -> Engine | None:
+    found = find_binary(spec, path, binary)
+    return _build_engine(spec, path, binary, explicit, found)
+
+
+def preview_engine(
+    spec: EngineSpec, path: str, binary: str | None, explicit: bool = False
+) -> Engine | None:
+    """Seed-only engine for the first paint; no `--help`/`--version` probe."""
+    found = find_binary(spec, path, binary)
+    launcher = find_launcher_for(path, spec)
+    if found is None:
+        if launcher is None or not explicit:
+            return None
+        _script, root = launcher
+        return _engine_from_spec(spec, None, root, spec.seed_specs(), complete=False)
+    root = launcher[1] if launcher is not None else _root_for(path, found)
+    return _engine_from_spec(spec, found, root, spec.seed_specs(), complete=False)
 
 
 # --------------------------------------------------------------------------- #
@@ -656,12 +600,28 @@ def _cache_save(data: dict[str, dict]) -> None:
     global _CACHE_DATA
     _CACHE_DATA = data
     path = cache_path()
+    tmp_name = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"__version__": CACHE_VERSION, "engines": data}
-        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=path.name + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_name = handle.name
+            handle.write(json.dumps(payload, indent=2))
+        os.replace(tmp_name, path)
+        tmp_name = None
     except OSError:
         pass
+    finally:
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
 
 
 def _cache_key(binary: Path) -> str:
@@ -705,7 +665,7 @@ def load_engine_cached(
             {name: FlagSpec(**table) for name, table in entry["specs"].items()},
             version=entry.get("version"),
         )
-    engine = load_engine(spec, path, binary, explicit)
+    engine = _build_engine(spec, path, binary, explicit, found, launcher)
     # Only a full flag list is worth reusing. A seed-only result (help failed)
     # is served for this call but not persisted, so the next run probes again.
     if engine is not None and engine.complete:

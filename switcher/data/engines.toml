@@ -176,6 +176,12 @@ type = "float"
 [seeds.llama.repeat-penalty]
 type = "float"
 
+[seeds.llama.presence-penalty]
+type = "float"
+
+[seeds.llama.frequency-penalty]
+type = "float"
+
 [[engine]]
 family = "llama.cpp"
 label = "llama.cpp"

@@ -14,6 +14,16 @@ from collections.abc import Iterable
 HOST = "127.0.0.1"
 
 
+def port_answers(host: str, port: int, timeout: float = 0.2) -> bool:
+    """True when something accepts TCP connections at host:port."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            return sock.connect_ex((host, port)) == 0
+    except OSError:
+        return False
+
+
 def is_free(port: int, host: str = HOST) -> bool:
     if not 0 < port < 65536:
         return False

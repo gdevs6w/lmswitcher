@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 from pathlib import Path
 
 from textual import work
@@ -10,13 +11,15 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
 from textual.screen import ModalScreen
-from textual.widgets import Button, Footer, Input, Label, RichLog, Static, Tree
+from textual.widgets import Button, Input, Label, RichLog, Static, Tree
 
 from .drop import parse_dropped_paths
+from .formatting import plural
+from .keynav import ArrowFormMixin
 from .models import ModelFile, human_size, scan_all
 
 
-class ModelsScreen(ModalScreen[None]):
+class ModelsScreen(ArrowFormMixin, ModalScreen[None]):
     BINDINGS = [
         Binding("escape", "close", "Close"),
         Binding("a", "add_dir", "Add folder"),
@@ -25,7 +28,6 @@ class ModelsScreen(ModalScreen[None]):
     ]
 
     CSS = """
-    #models-box { width: 90%; height: 85%; padding: 1 2; background: $surface; }
     #drop-zone {
         height: 3; content-align: center middle; color: $text-muted;
         border: dashed #5a5a5a;
@@ -44,18 +46,26 @@ class ModelsScreen(ModalScreen[None]):
         self._done = False
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="models-box"):
-            yield Label("model folders", id="models-title")
+        with Vertical(id="models-box", classes="dialog dialog-wide"):
+            yield Label("model folders", id="models-title", classes="dialog-title")
             yield Tree("models", id="model-tree")
             yield Static(
                 "drop folders or .gguf files here, or type a path below",
                 id="drop-zone",
             )
-            yield Input(placeholder="C:\\models  (Enter to add folder)", id="dir-input")
+            yield Input(
+                placeholder="path to a folder (Enter to add)",
+                id="dir-input",
+                compact=True,
+            )
             yield RichLog(id="models-log", wrap=True, markup=False)
+            yield Static(
+                "↑↓/Tab — move · Enter — open · a — add folder · r — rescan · "
+                "d — remove folder · Esc — close",
+                classes="dialog-hint",
+            )
             with Horizontal(classes="dialog-buttons"):
                 yield Button("Close", id="close")
-        yield Footer()
 
     def on_mount(self) -> None:
         self.call_after_refresh(self._init)
@@ -63,7 +73,7 @@ class ModelsScreen(ModalScreen[None]):
     def _init(self) -> None:
         tree = self.query_one("#model-tree", Tree)
         tree.root.expand()
-        self._log(f"{len(self._dirs)} folder(s) tracked")
+        self._log(f"{plural(len(self._dirs), 'folder')} tracked")
         self.rescan()
         self.query_one("#dir-input", Input).focus()
 
@@ -80,7 +90,7 @@ class ModelsScreen(ModalScreen[None]):
         self.query_one("#dir-input", Input).focus()
 
     def action_rescan(self) -> None:
-        self.rescan()
+        self.rescan(force=True)
 
     def action_remove_dir(self) -> None:
         tree = self.query_one("#model-tree", Tree)
@@ -95,7 +105,7 @@ class ModelsScreen(ModalScreen[None]):
             return
         self._set_dirs([d for d in self._dirs if d != root])
         self.notify(f"Removed {root}")
-        self.rescan()
+        self.rescan(force=True)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id != "dir-input":
@@ -118,29 +128,35 @@ class ModelsScreen(ModalScreen[None]):
 
     def _add_paths(self, paths: list[Path]) -> None:
         added = 0
+        tracked = {
+            os.path.normcase(str(Path(d).resolve()))
+            for d in self._dirs
+            if Path(d).exists()
+        }
         for path in paths:
             target = path if path.is_dir() else path.parent
             if not target.is_dir():
                 self._log(f"✗ not a folder: {path}")
                 continue
+            resolved = os.path.normcase(str(target.resolve()))
             text = str(target)
-            if any(Path(d).resolve() == target.resolve() for d in self._dirs if Path(d).exists()):
+            if resolved in tracked:
                 self._log(f"· already tracked: {text}")
                 continue
+            tracked.add(resolved)
             self._dirs.append(text)
             added += 1
             self._log(f"✓ added: {text}")
         if added:
             self._set_dirs(self._dirs)
-            self.rescan()
+            self.rescan(force=True)
 
     @work(exclusive=True, group="scan")
-    async def rescan(self) -> None:
-        self._log("scanning...")
-        models = await asyncio.to_thread(scan_all, list(self._dirs))
+    async def rescan(self, force: bool = False) -> None:
+        models = await asyncio.to_thread(scan_all, list(self._dirs), force=force)
         self.models = models
         self._render_tree(models)
-        self._log(f"{len(models)} model(s) found")
+        self._log(f"{plural(len(models), 'model')} found")
 
     def _render_tree(self, models: list[ModelFile]) -> None:
         tree = self.query_one("#model-tree", Tree)
@@ -184,7 +200,7 @@ class ModelsScreen(ModalScreen[None]):
             self.action_close()
 
     def action_close(self) -> None:
-        if self._done:
+        if self._done or not self.is_attached:
             return
         self._done = True
         self.dismiss(None)

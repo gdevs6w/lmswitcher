@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -8,6 +9,12 @@ MODEL_SUFFIXES = (".gguf", ".ggml")
 
 MAX_ENTRIES = 50_000
 MAX_DEPTH = 8
+
+#: Scanning a large model tree walks tens of thousands of entries. The folder
+#: list rarely changes while the UI is open, so results are reused briefly and
+#: invalidated by the roots' mtimes (manual rescan passes force=True).
+_CACHE_TTL = 5.0
+_SCAN_CACHE: dict[tuple, tuple[float, tuple[int, ...], list[ModelFile]]] = {}
 
 
 @dataclass(frozen=True)
@@ -80,14 +87,33 @@ def _sorted(found: list[ModelFile], base: Path) -> list[ModelFile]:
     return sorted(found, key=lambda m: str(m.rel).lower())
 
 
-def scan_all(roots: list[str]) -> list[ModelFile]:
+def scan_all(roots: list[str], *, force: bool = False) -> list[ModelFile]:
+    key = tuple(roots)
+    stamps = tuple(_root_mtime(root) for root in roots)
+    now = time.monotonic()
+    cached = _SCAN_CACHE.get(key)
+    if (
+        not force
+        and cached is not None
+        and cached[0] == stamps
+        and now - cached[1] < _CACHE_TTL
+    ):
+        return list(cached[2])
     seen: set[str] = set()
     models: list[ModelFile] = []
     for root in roots:
         for model in scan_dir(root):
-            key = model.path.lower()
-            if key in seen:
+            item = model.path.lower()
+            if item in seen:
                 continue
-            seen.add(key)
+            seen.add(item)
             models.append(model)
-    return models
+    _SCAN_CACHE[key] = (stamps, time.monotonic(), models)
+    return list(models)
+
+
+def _root_mtime(root: str) -> int:
+    try:
+        return Path(root).expanduser().stat().st_mtime_ns
+    except OSError:
+        return 0

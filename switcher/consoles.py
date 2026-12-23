@@ -16,7 +16,7 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, RichLog
 
-from .processes import read_since, read_tail
+from .logio import file_size, read_since, read_tail
 from .status import BuildStatus, status_dot
 
 #: Lines kept per tab, so switching back does not lose the recent output.
@@ -51,7 +51,15 @@ def write_lines(log: RichLog, lines: list[str]) -> None:
     if not lines:
         return
     capped = [shorten(line) for line in lines]
-    log.write(Text("\n".join(capped)) if len(capped) > 1 else capped[0])
+    # Follow the end only if the view was already there: `RichLog` otherwise
+    # yanks the viewport back to the last line on every write, so scrolling
+    # up to read older output was useless while the server kept writing.
+    # (A fresh `clear()` leaves the view at the end, so a tab switch still
+    # shows the last line.)
+    follow = log.is_vertical_scroll_end
+    log.write(
+        Text("\n".join(capped)) if len(capped) > 1 else capped[0], scroll_end=follow
+    )
 
 
 @dataclass
@@ -77,10 +85,16 @@ class ConsolePanel(Vertical):
         self.tabs: dict[str, ConsoleTab] = {}
         self.active: str = APP_KEY
         self.tabs[APP_KEY] = ConsoleTab(key=APP_KEY, label=APP_LABEL)
+        #: Tabs with a log read in flight. The periodic poll and the
+        #: catch-up on tab switch used to read the same offset concurrently
+        #: and append the same lines twice.
+        self._reading: set[str] = set()
 
     def compose(self) -> ComposeResult:
         yield Horizontal(id="console-tabs")
-        yield RichLog(id="console-log", wrap=True, markup=False, highlight=False)
+        yield RichLog(
+            id="console-log", wrap=True, markup=False, highlight=False, auto_scroll=False
+        )
 
     def on_mount(self) -> None:
         self._render_bar()
@@ -156,14 +170,7 @@ class ConsolePanel(Vertical):
 
     @staticmethod
     def _offset_now(path: str | None) -> int:
-        if not path:
-            return 0
-        from pathlib import Path
-
-        try:
-            return Path(path).stat().st_size
-        except OSError:
-            return 0
+        return file_size(path)
 
     def ensure(self, key: str, label: str) -> None:
         if key not in self.tabs:
@@ -273,27 +280,28 @@ class ConsolePanel(Vertical):
 
     @work(exclusive=True, group="console-poll")
     async def _poll_once(self) -> None:
-        tab = self.tabs.get(self.active)
-        if tab is None or not tab.path:
-            return
-        path, offset = tab.path, tab.offset
-        lines, offset = await asyncio.to_thread(read_since, path, offset)
-        if tab.path != path:
-            return
-        tab.offset = offset
-        self.append(tab.key, lines)
+        await self._read_tab(self.active)
 
     @work(exclusive=True, group="console-catchup")
     async def _catch_up(self, key: str) -> None:
+        await self._read_tab(key)
+
+    async def _read_tab(self, key: str) -> None:
         tab = self.tabs.get(key)
-        if tab is None or not tab.path:
+        if tab is None or not tab.path or key in self._reading:
             return
-        path, offset = tab.path, tab.offset
-        lines, offset = await asyncio.to_thread(read_since, path, offset)
-        if tab.path != path:
-            return
-        tab.offset = offset
-        self.append(key, lines)
+        self._reading.add(key)
+        try:
+            path, offset = tab.path, tab.offset
+            lines, new_offset = await asyncio.to_thread(read_since, path, offset)
+            # `sync` (a rotation/attach) may have moved the tab while the read
+            # was in flight; never replay lines from its previous offset.
+            if tab.path != path or tab.offset != offset:
+                return
+            tab.offset = new_offset
+            self.append(key, lines)
+        finally:
+            self._reading.discard(key)
 
 
 def initial_tail(path: str | None) -> list[str]:

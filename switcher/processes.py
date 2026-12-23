@@ -8,9 +8,8 @@ which binary".
 from __future__ import annotations
 
 import json
+import os
 import re
-import socket
-import tempfile
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +22,8 @@ except ImportError:  # pragma: no cover - psutil is a hard dependency of the UI
 from .config import Build, Config, Profile
 from .discovery import resolve_binary
 from .engines import Engine, EngineSpec, config_port, launcher_names, process_names
+from .logio import capture_log_path, read_since, read_tail, ready_file_path  # noqa: F401
+from .ports import port_answers
 from .spec import split_command
 
 
@@ -98,6 +99,27 @@ def profile_port(profile: Profile) -> int:
     return 0
 
 
+def _profile_parsed(profile: Profile) -> tuple[list[str], str | None, str | None]:
+    """Parsed profile command (`args`, model, run config), cached per profile."""
+    key = (id(profile), profile.command)
+    cached = _PROFILE_ARGS.get(key)
+    if cached is not None:
+        return cached
+    args = split_command(profile.command)
+    parsed = (
+        args,
+        arg_value(args, "--model", "-m"),
+        arg_value(args, "--config", "-config"),
+    )
+    if len(_PROFILE_ARGS) > 512:
+        _PROFILE_ARGS.clear()
+    _PROFILE_ARGS[key] = parsed
+    return parsed
+
+
+_PROFILE_ARGS: dict[tuple[int, str], tuple[list[str], str | None, str | None]] = {}
+
+
 def profile_for_server(build: Build, server: RunningServer) -> Profile | None:
     """Which profile of `build` this process is running, if it can be told.
 
@@ -108,8 +130,7 @@ def profile_for_server(build: Build, server: RunningServer) -> Profile | None:
     server_config = arg_value(server.cmdline, "--config", "-config")
     port_matches: list[Profile] = []
     for profile in build.profiles:
-        args = split_command(profile.command)
-        model = arg_value(args, "--model", "-m")
+        _args, model, _config = _profile_parsed(profile)
         if profile.config and server_config and same_path(profile.config, server_config):
             return profile
         if model and server_model and same_path(model, server_model):
@@ -127,9 +148,7 @@ def _proc_name(proc: psutil.Process) -> str:
 
 
 def _is_port_listening(port: int, host: str = "127.0.0.1") -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.15)
-        return sock.connect_ex((host, port)) == 0
+    return port_answers(host, port, timeout=0.15)
 
 
 def check_health(port: int, path: str = "/health", timeout: float = 0.4) -> bool:
@@ -142,28 +161,6 @@ def check_health(port: int, path: str = "/health", timeout: float = 0.4) -> bool
             return 200 <= response.status < 300
     except Exception:
         return False
-
-
-def ready_file_path(family: str, port: int) -> Path:
-    """Where a wrapper publishes its instance record."""
-    return Path(tempfile.gettempdir()) / "switcher" / f"{family}-{port or 0}.ready.json"
-
-
-def capture_log_path(family: str, port: int) -> Path:
-    """Where a directly-started engine's stdout/stderr are captured.
-
-    Unlike the engine's own ``--log-file``, this file is written by the OS
-    redirect, so it exists even for engines that have no log flag. Because the
-    output goes to a file (not a pipe owned by the switcher), the server keeps
-    running after the switcher exits, and the log survives for reattachment.
-    """
-    family = re.sub(r"[^A-Za-z0-9._-]+", "_", family or "engine") or "engine"
-    return (
-        Path(tempfile.gettempdir())
-        / "switcher"
-        / "logs"
-        / f"{family}-{port or 0}.stdout.log"
-    )
 
 
 def _pid_alive(pid: int) -> bool:
@@ -225,12 +222,14 @@ def _port_from_cmdline(cmdline: list[str]) -> int | None:
     return None
 
 
+def _norm_path(value: str | Path) -> str:
+    return os.path.normcase(os.path.abspath(os.path.expanduser(str(value))))
+
+
 def _matches_build(exe: str, build_path: str) -> bool:
     try:
         return (
-            str(Path(exe).resolve())
-            .lower()
-            .startswith(str(Path(build_path).expanduser().resolve()).lower())
+            _norm_path(exe).startswith(_norm_path(build_path))
         )
     except OSError:
         return False
@@ -239,14 +238,14 @@ def _matches_build(exe: str, build_path: str) -> bool:
 def _cmdline_inside(cmdline: list[str], build_path: str) -> bool:
     """A wrapper script lives inside the build, even when `exe` is python.exe."""
     try:
-        root = str(Path(build_path).expanduser().resolve()).lower()
+        root = _norm_path(build_path)
     except OSError:
         return False
     for token in cmdline:
         if not token or token.startswith("-"):
             continue
         try:
-            if str(Path(token).resolve()).lower().startswith(root):
+            if _norm_path(token).startswith(root):
                 return True
         except OSError:
             continue
@@ -260,6 +259,30 @@ def _build_name_for(exe: str, cmdline: list[str], builds: list) -> str | None:
     for build in builds:
         if _cmdline_inside(cmdline, build.path):
             return build.name
+    return None
+
+
+def _build_name_for_roots(
+    exe: str, cmdline: list[str], roots: list[tuple[str, str]]
+) -> str | None:
+    if exe:
+        try:
+            exe_norm = _norm_path(exe)
+        except OSError:
+            exe_norm = ""
+        if exe_norm:
+            for name, root in roots:
+                if exe_norm.startswith(root):
+                    return name
+    for name, root in roots:
+        for token in cmdline:
+            if not token or token.startswith("-"):
+                continue
+            try:
+                if _norm_path(token).startswith(root):
+                    return name
+            except OSError:
+                continue
     return None
 
 
@@ -299,10 +322,12 @@ def list_servers(config: Config) -> list[RunningServer]:
     from .runner import resolve_engine_spec
 
     specs = {build.name: resolve_engine_spec(build) for build in config.builds}
+    roots = [(build.name, _norm_path(build.path)) for build in config.builds]
     servers: list[RunningServer] = []
     names = _process_names()
     launchers = launcher_names()
-    candidates = names | {"python", "python3", "pythonw"}
+    python_names = {"python", "python3", "pythonw"}
+    candidates = names | python_names
     for proc in psutil.process_iter(["pid", "name"]):
         name = _proc_name(proc)
         if name not in candidates:
@@ -313,15 +338,17 @@ def list_servers(config: Config) -> list[RunningServer]:
             proc.oneshot()
             info = proc.info
             cmdline = list(proc.cmdline())
-            exe = proc.exe()
+            # A wrapper runs as python; its script path is in cmdline, and
+            # `exe()` there is just the interpreter (an extra Windows call).
+            exe = "" if name in python_names else proc.exe()
         except (psutil.Error, OSError):
             continue
+        port = _port_from_cmdline(cmdline)
         if name not in names and not (
-            _looks_like_wrapper(cmdline, launchers) and _port_from_cmdline(cmdline) is not None
+            _looks_like_wrapper(cmdline, launchers) and port is not None
         ):
             continue
-        port = _port_from_cmdline(cmdline)
-        build_name = _build_name_for(exe, cmdline, config.builds)
+        build_name = _build_name_for_roots(exe, cmdline, roots) if roots else None
         spec = specs.get(build_name) if build_name else None
         listening = bool(port and _is_port_listening(port))
         status = "listening" if listening else ("starting" if port else "running")
@@ -393,45 +420,6 @@ def log_path_for(
             if captured.is_file():
                 return str(captured)
     return None
-
-
-def read_tail(path: str, lines: int = 200) -> tuple[list[str], int]:
-    """The last `lines` lines of a file and the offset just after them."""
-    try:
-        size = Path(path).stat().st_size
-        with open(path, "rb") as handle:
-            start = max(0, size - 64_000)
-            handle.seek(start)
-            data = handle.read()
-        text = data.decode("utf-8", "replace")
-        rows = text.splitlines()
-        if start > 0 and rows:
-            rows = rows[1:]
-        return rows[-lines:], size
-    except OSError:
-        return [], 0
-
-
-def read_since(path: str, offset: int) -> tuple[list[str], int]:
-    """New lines written after `offset` (the incomplete last one is held back)."""
-    try:
-        with open(path, "rb") as handle:
-            handle.seek(offset)
-            data = handle.read()
-    except OSError:
-        return [], offset
-    if not data:
-        return [], offset
-    end = offset + len(data)
-    text = data.decode("utf-8", "replace")
-    if text and not text.endswith("\n"):
-        # Keep the partial line for the next poll.
-        cut = text.rfind("\n")
-        if cut == -1:
-            return [], offset
-        text = text[: cut + 1]
-        end = offset + len(text.encode("utf-8"))
-    return text.splitlines(), end
 
 
 def stop_process(pid: int, timeout: float = 5.0) -> bool:

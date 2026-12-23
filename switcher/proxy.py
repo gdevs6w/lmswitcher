@@ -16,10 +16,8 @@ import contextlib
 import http.client
 import json
 import os
-import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.parse
@@ -59,7 +57,9 @@ CHUNK = 64 * 1024
 
 
 def state_dir() -> Path:
-    return Path(tempfile.gettempdir()) / "switcher"
+    from .logio import temp_dir
+
+    return temp_dir()
 
 
 def state_path() -> Path:
@@ -76,12 +76,27 @@ def log_path() -> Path:
     return state_dir() / "proxy.log"
 
 
+_STATE_CACHE: dict[str, tuple[int, int, dict]] = {}
+
+
 def read_state() -> dict:
+    path = state_path()
     try:
-        data = json.loads(state_path().read_text(encoding="utf-8"))
+        stat = path.stat()
+    except OSError:
+        _STATE_CACHE.pop(str(path), None)
+        return {}
+    key = str(path)
+    cached = _STATE_CACHE.get(key)
+    if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+        return cached[2]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return data if isinstance(data, dict) else {}
+    result = data if isinstance(data, dict) else {}
+    _STATE_CACHE[key] = (stat.st_mtime_ns, stat.st_size, result)
+    return result
 
 
 def write_state(data: dict) -> Path:
@@ -90,6 +105,7 @@ def write_state(data: dict) -> Path:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, path)
+    _STATE_CACHE.pop(str(path), None)
     return path
 
 
@@ -600,9 +616,9 @@ def _clear_pid() -> None:
 
 
 def _port_answers(host: str, port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.2)
-        return sock.connect_ex((host, port)) == 0
+    from .ports import port_answers
+
+    return port_answers(host, port, timeout=0.2)
 
 
 def spawn_proxy(config, *, wait: float = 5.0) -> tuple[int, str]:

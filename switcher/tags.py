@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -144,7 +145,8 @@ def _version_from_files(directories: list[Path]) -> tuple[str | None, str | None
             if not path.is_file():
                 continue
             try:
-                text = path.read_text(encoding="utf-8", errors="replace")
+                with open(path, "rb") as handle:
+                    text = handle.read(256_000).decode("utf-8", "replace")
             except OSError:
                 continue
             version = _CACHE_VERSION_RE.search(text)
@@ -166,7 +168,7 @@ def _version_from_binary(binary: Path, workdir: Path) -> tuple[str | None, str |
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=5,
+            timeout=3,
         )
     except (OSError, subprocess.SubprocessError):
         return None, None
@@ -184,27 +186,81 @@ def _checkout_root(start: Path) -> Path | None:
     return None
 
 
-def _git(root: Path, *args: str) -> str | None:
+def _git_dir(root: Path) -> Path | None:
+    marker = root / ".git"
+    if marker.is_dir():
+        return marker
+    if marker.is_file():
+        try:
+            line = marker.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+        if line.startswith("gitdir:"):
+            target = Path(line.split(":", 1)[1].strip())
+            return target if target.is_absolute() else (root / target).resolve()
+    return None
+
+
+def _remote_url(root: Path) -> str | None:
+    gitdir = _git_dir(root)
+    if gitdir is None:
+        return None
     try:
-        result = subprocess.run(
-            ["git", "-C", str(root), *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=4,
-        )
-    except (OSError, subprocess.SubprocessError):
+        text = (gitdir / "config").read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return None
-    if result.returncode != 0:
+    in_origin = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("["):
+            in_origin = bool(re.match(r'\[remote\s+"origin"\]', line))
+            continue
+        if in_origin and "=" in line:
+            key, value = line.split("=", 1)
+            if key.strip().lower() == "url":
+                return value.strip() or None
+    return None
+
+
+def _head_commit(root: Path) -> str | None:
+    gitdir = _git_dir(root)
+    if gitdir is None:
         return None
-    return result.stdout.strip() or None
+    try:
+        head = (gitdir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not head:
+        return None
+    if head.startswith("ref:"):
+        ref = head.split(":", 1)[1].strip()
+        try:
+            sha = (gitdir / ref).read_text(encoding="utf-8", errors="replace").strip()
+            if sha:
+                return sha[:7]
+        except OSError:
+            pass
+        try:
+            packed = (gitdir / "packed-refs").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        for line in packed.splitlines():
+            line = line.strip()
+            if not line or line.startswith(("#", "^")):
+                continue
+            parts = line.split(" ", 1)
+            if len(parts) == 2 and parts[1].strip() == ref:
+                return parts[0].strip()[:7]
+        return None
+    return head[:7] if re.fullmatch(r"[0-9a-fA-F]{7,}", head) else None
 
 
 def _fork_tag(root: Path | None) -> str | None:
     if root is None:
         return None
-    remote = _git(root, "config", "--get", "remote.origin.url")
+    remote = _remote_url(root)
     if not remote:
         return None
     remote = remote.rstrip("/")
@@ -220,8 +276,31 @@ def _fork_tag(root: Path | None) -> str | None:
     return None
 
 
-def detect_info(path: str | Path, binary: str | None = None, allow_run: bool = True) -> BuildInfo:
-    root = Path(path).expanduser()
+#: `detect_info` runs git/config work, version-file reads and sometimes
+#: `--version`. Keep the result briefly so repeated UI updates are free; a manual
+#: tag refresh passes force=True.
+_INFO_CACHE: dict[tuple, tuple[float, BuildInfo]] = {}
+_INFO_TTL = 30.0
+
+
+def detect_info(
+    path: str | Path,
+    binary: str | None = None,
+    allow_run: bool = True,
+    *,
+    force: bool = False,
+) -> BuildInfo:
+    cache_key = (str(Path(path).expanduser()), binary, allow_run)
+    now = time.monotonic()
+    cached = _INFO_CACHE.get(cache_key)
+    if not force and cached is not None and now - cached[0] < _INFO_TTL:
+        return cached[1]
+    info = _detect_info(Path(path).expanduser(), binary, allow_run)
+    _INFO_CACHE[cache_key] = (time.monotonic(), info)
+    return info
+
+
+def _detect_info(root: Path, binary: str | None, allow_run: bool) -> BuildInfo:
     if root.is_dir():
         names = [binary] if binary else []
         names.append(default_binary())
@@ -249,7 +328,7 @@ def detect_info(path: str | Path, binary: str | None = None, allow_run: bool = T
     )
     info.version, info.commit = _version_from_files(directories)
     if info.commit is None and checkout is not None:
-        info.commit = _git(checkout, "rev-parse", "--short", "HEAD")
+        info.commit = _head_commit(checkout)
     if info.version is None and allow_run and binary_path.is_file():
         info.version, commit = _version_from_binary(binary_path, binary_dir)
         info.commit = info.commit or commit

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import contextlib
 import os
-import sys
+import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import tomli_w
+
+from .paths import user_config_file
 
 
 def config_path() -> Path:
@@ -15,11 +18,7 @@ def config_path() -> Path:
     override = os.environ.get("SWITCHER_CONFIG")
     if override:
         return Path(override)
-    if sys.platform == "win32":
-        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
-    else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return base / "switcher" / "config.toml"
+    return user_config_file("config.toml")
 
 
 @dataclass
@@ -169,11 +168,30 @@ def _proxy_from_dict(raw: object) -> ProxySettings:
     )
 
 
+#: (path, mtime_ns, size) -> parsed TOML. The proxy daemon reloads config every
+#: couple of seconds; parsing the same unchanged file there was pure overhead.
+_RAW_CACHE: dict[str, tuple[int, int, dict]] = {}
+
+
+def _raw_config(path: Path) -> dict:
+    try:
+        stat = path.stat()
+    except OSError:
+        return {}
+    key = str(path)
+    cached = _RAW_CACHE.get(key)
+    if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+        return cached[2]
+    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    _RAW_CACHE[key] = (stat.st_mtime_ns, stat.st_size, raw)
+    return raw
+
+
 def load_config(path: Path | None = None) -> Config:
     path = path or config_path()
-    if not path.is_file():
+    raw = _raw_config(path)
+    if not raw:
         return Config()
-    raw = tomllib.loads(path.read_text(encoding="utf-8"))
     favorites = raw.get("favorites", {})
     return Config(
         builds=[_build_from_dict(b) for b in raw.get("build", [])],
@@ -230,7 +248,30 @@ def save_config(config: Config, path: Path | None = None) -> Path:
             "startup_timeout": config.proxy.startup_timeout,
         },
     }
-    path.write_text(tomli_w.dumps(data), encoding="utf-8")
+    payload = tomli_w.dumps(data)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=path.name + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_name = handle.name
+            handle.write(payload)
+        os.replace(tmp_name, path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+    try:
+        stat = path.stat()
+        _RAW_CACHE[str(path)] = (stat.st_mtime_ns, stat.st_size, data)
+    except OSError:
+        pass
     return path
 
 

@@ -2,11 +2,18 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
 
 SEARCH_SUBDIRS = ("", "build/bin", "build/Release", "bin", "build")
 
 MAX_SCAN_ENTRIES = 20_000
+
+#: Short-lived memo for directory lookups. `find_binary`/`detect_info`/process
+#: scans re-ask the same question on every tick; a full BFS per candidate is the
+#: most expensive part of a scan when a binary is missing or nested.
+_CACHE_TTL = 5.0
+_CACHE: dict[tuple, tuple[float, int | None, object]] = {}
 
 #: Files that look like an engine but are launcher scripts or docs. A shell
 #: script named `strata` in terminal/bin is not an executable engine.
@@ -60,6 +67,28 @@ def _resolve_relative(root: Path, binary: str) -> Path | None:
     return None
 
 
+def _root_stamp(root: Path) -> int | None:
+    try:
+        return root.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _cached(key: tuple, root: Path, compute):
+    stamp = _root_stamp(root)
+    now = time.monotonic()
+    entry = _CACHE.get(key)
+    if entry is not None and entry[0] == stamp and now - entry[1] < _CACHE_TTL:
+        return entry[2]
+    value = compute()
+    _CACHE[key] = (stamp, time.monotonic(), value)
+    return value
+
+
+def clear_caches() -> None:
+    _CACHE.clear()
+
+
 def resolve_binary(path: str, binary: str) -> Path | None:
     """Locate a build's server executable.
 
@@ -73,7 +102,11 @@ def resolve_binary(path: str, binary: str) -> Path | None:
         return root if root.is_file() else None
     if root.is_file():
         return root
+    key = ("resolve", os.path.normcase(os.path.abspath(str(root))), binary.lower())
+    return _cached(key, root, lambda: _resolve_binary(root, binary))
 
+
+def _resolve_binary(root: Path, binary: str) -> Path | None:
     raw = Path(binary.replace("\\", "/")).expanduser()
     if raw.is_absolute():
         for candidate in _with_exe(raw):
@@ -137,6 +170,11 @@ def list_binaries(path: str) -> list[str]:
         return [root.name] if is_executable(root) else []
     if not root.is_dir():
         return []
+    key = ("list", os.path.normcase(os.path.abspath(str(root))))
+    return list(_cached(key, root, lambda: _list_binaries(root)))
+
+
+def _list_binaries(root: Path) -> list[str]:
     found: set[str] = set()
     scanned: set[Path] = set()
     budget = MAX_SCAN_ENTRIES
@@ -178,6 +216,24 @@ def discover(path: str) -> tuple[str, str] | None:
     return discover_with(path, (default_binary(),))
 
 
+def engine_and_relative(root: Path, found: Path) -> tuple[str, str]:
+    """The engine folder and the executable's path relative to it.
+
+    A build is a folder. `root` is that folder as the user gave it; `found` is
+    the executable inside it. When the two are unrelated (an absolute binary
+    outside the folder) fall back to the binary's own folder, so the pair still
+    describes a runnable build.
+    """
+    root = root.expanduser()
+    if root.is_file():
+        root = root.parent
+    try:
+        rel = found.relative_to(root)
+        return str(root), str(rel)
+    except ValueError:
+        return str(found.parent), found.name
+
+
 def _relative_to_root(root: Path, found: Path) -> str:
     try:
         return str(found.relative_to(root))
@@ -197,7 +253,17 @@ def discover_with(path: str, binary_names: tuple[str, ...]) -> tuple[str, str] |
         return str(root.parent), root.name
     if not root.is_dir():
         return None
+    key = (
+        "discover",
+        os.path.normcase(os.path.abspath(str(root))),
+        tuple(binary_names),
+    )
+    return _cached(key, root, lambda: _discover_with(root, binary_names))
 
+
+def _discover_with(
+    root: Path, binary_names: tuple[str, ...]
+) -> tuple[str, str] | None:
     all_names: list[str] = []
     for binary in binary_names:
         for name in _names(binary):
